@@ -107,8 +107,14 @@ pub(super) const PML4_SHIFT: usize = 39;
 const TABLE_SIZE: usize = 512;
 /// When process context IDs are enabled, the bits 11:0 in CR3 are used to identify the PCID.
 /// We use the max ID for the user inside the VM and max ID - 1 for the root user.
+#[cfg(target_feature = "invpcid")]
 pub(super) const USER_PCID: u64 = (1 << 12) - 1;
+#[cfg(target_feature = "invpcid")]
 pub(super) const ROOT_PCID: u64 = (1 << 12) - 2;
+#[cfg(not(target_feature = "invpcid"))]
+pub(super) const USER_PCID: u64 = 0;
+#[cfg(not(target_feature = "invpcid"))]
+pub(super) const ROOT_PCID: u64 = 0;
 
 fn u8_slice_to_u64_slice(input: &mut [u8]) -> &mut [u64] {
     assert!(
@@ -714,7 +720,10 @@ fn set_page_table(
 
 fn setup_long_mode(sregs: &mut kvm_sregs, xregs: &mut kvm_xcrs) {
     sregs.cr4 =
-        CR4_PAE | CR4_PCIDE | CR4_PGE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_FSGSBASE | CR4_OSXSAVE;
+        CR4_PAE | CR4_PGE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_FSGSBASE | CR4_OSXSAVE;
+    if cfg!(target_feature = "invpcid") {
+        sregs.cr4 |= CR4_PCIDE; 
+    }
     sregs.cr0 = CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_WP | CR0_AM | CR0_PG;
     sregs.efer = EFER_LME | EFER_LMA;
     if cfg!(target_feature = "avx512f") {
