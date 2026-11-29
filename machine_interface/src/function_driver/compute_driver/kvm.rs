@@ -297,6 +297,19 @@ impl EngineLoop for KvmLoop {
             }
         };
 
+        // Need to reset the virtual address space that changes, to ensure TLB entries get flushed.
+        unsafe {
+            self.vm
+                .set_user_memory_region(kvm_userspace_memory_region {
+                    slot: 0,
+                    flags: 0,
+                    guest_phys_addr: 0x0,
+                    memory_size: 0,
+                    userspace_addr: kvm_context.backing_memory.get_mut_u64().as_ptr() as u64,
+                })
+                .unwrap();
+        }
+
         // get iterator over the page table after the function ran
         let page_iter =
             PageMapeIterator::new(kvm_context.backing_memory.get_mut_u64(), page_table_root);
