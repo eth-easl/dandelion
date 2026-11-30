@@ -262,6 +262,9 @@ fn run_thread<E: EngineLoop>(core_id: u8, mut queue: impl EngineWorkQueue, mut e
 
                 recorder.set_timestamp_now(Timestamp::EngineEnd);
                 drop(recorder);
+                drop(function);
+                drop(alternative);
+                drop(input_sets);
 
                 // TODO return error from engine.
                 if let Ok((exit_code, items)) = &result {

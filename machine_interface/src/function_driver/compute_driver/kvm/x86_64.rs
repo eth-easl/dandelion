@@ -101,7 +101,6 @@ const LARGE_PAGE_SHIFT: usize = 21;
 pub const LARGE_PAGE: usize = 1 << LARGE_PAGE_SHIFT;
 pub(super) const HUGE_PAGE_SHIFT: usize = 30;
 pub(super) const HUGE_PAGE: usize = 1 << HUGE_PAGE_SHIFT;
-pub(super) const PML4_SHIFT: usize = 39;
 const TABLE_SIZE: usize = 512;
 /// When process context IDs are enabled, the bits 11:0 in CR3 are used to identify the PCID.
 /// We use the max ID for the user inside the VM and max ID - 1 for the root user.
