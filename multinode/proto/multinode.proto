@@ -125,12 +125,18 @@ message IoCompletionDelivery {
     string journal_line = 1;
 }
 
+message IoClaimId {
+    uint64 owner_incarnation = 1;
+    uint64 sequence = 2;
+}
+
 message IoCompletionAcknowledgement {
     string run_id = 1;
     repeated uint64 io_path = 2;
     // False retains the submitted durable outputs; true deletes them as a duplicate or late result.
     bool delete_outputs = 3;
     uint64 request_item_index = 4;
+    IoClaimId claim_id = 5;
 }
 
 message IoCoordinationKey {
@@ -165,7 +171,7 @@ message IoResolveResponse {
         string failed = 5;
         IoResolveRetry retry = 6;
     }
-    uint64 claim_id = 7;
+    IoClaimId claim_id = 7;
 }
 
 message IoResolvedOutputs {
@@ -179,7 +185,7 @@ message IoResolvedRequest {
         IoResolvedOutputs completed = 2;
         string failed = 3;
     }
-    uint64 claim_id = 4;
+    IoClaimId claim_id = 4;
 }
 
 // Message from remote node to get work or return completed tasks
@@ -197,6 +203,7 @@ message RemoteMessage {
         bool shutdown = 5;
         // Durable async IO completion awaiting owner acknowledgement
         IoCompletionDelivery io_completion = 6;
+        bool io_replay_complete = 7;
     }
 }
 

@@ -217,8 +217,8 @@ pub struct DandelionConfig {
     #[serde(default)]
     pub multinode_reconnect_interval_ms: u64,
 
-    /// Multinode: how long the master waits after a worker disconnects before its running I/O is handed to another worker.
-    /// 0 waits until the worker reconnects.
+    /// Multinode: how long the owner waits for worker reconnection or journal replay before retrying unresolved I/O.
+    /// 0 waits for reconnection and replay without a time limit.
     #[arg(long, env, default_value_t = DEFAULT_MULTINODE_IO_DISCONNECT_TIMEOUT)]
     #[serde(default)]
     pub multinode_io_disconnect_timeout_ms: u64,

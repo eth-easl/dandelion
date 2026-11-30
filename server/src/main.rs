@@ -408,6 +408,11 @@ fn main() {
     print!(" exactly-once");
     println!();
 
+    #[cfg(feature = "at-least-once")]
+    let recoverable_runs = system_runtime
+        .block_on(async_invocation::list_recoverable_invocations())
+        .expect("Should be able to load recoverable invocations");
+
     let client_shutdown_option = if let Some(multinode_settings) =
         multinode::config::MultinodeConfig::load(config.multinode_config.as_deref())
     {
@@ -423,6 +428,24 @@ fn main() {
         let export_registry = ExportRegistry::new(node_id);
 
         let data_server_urls = multinode_settings.data_server_urls();
+        #[cfg(feature = "exactly-once")]
+        if multinode_settings.queue_server.node_id == node_id && !recoverable_runs.is_empty() {
+            export_registry.prepare_io_recovery(
+                data_server_urls
+                    .keys()
+                    .copied()
+                    .filter(|worker| *worker != node_id),
+                recoverable_runs.iter().map(|run| run.run_id),
+            );
+            if config.multinode_io_disconnect_timeout_ms > 0 {
+                let timeout =
+                    std::time::Duration::from_millis(config.multinode_io_disconnect_timeout_ms);
+                let registry = export_registry.clone();
+                system_runtime.spawn(async move {
+                    registry.finish_io_recovery_on_timeout(timeout).await;
+                });
+            }
+        }
         let data_server_address = data_server_urls
             .get(&node_id)
             .unwrap_or_else(|| panic!("No data server entry for node {}", node_id));
@@ -508,7 +531,10 @@ fn main() {
     }
     #[cfg(feature = "at-least-once")]
     system_runtime
-        .block_on(frontend::resume_recoverable_invocations(dispatcher))
+        .block_on(frontend::resume_recoverable_invocations(
+            dispatcher,
+            recoverable_runs,
+        ))
         .expect("Should be able to resume recoverable invocations");
 
     // Run this server for... forever... unless I receive a signal!

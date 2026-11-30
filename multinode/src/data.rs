@@ -12,7 +12,8 @@ use machine_interface::function_driver::system_driver::recovery_log::accept_loca
 #[cfg(feature = "at-least-once")]
 use machine_interface::{
     composition::{
-        IoCompletedOutput, IoCompletionOutcome, IoCoordinationCompletion, IoRequest, IoRequestId,
+        IoClaimId, IoCompletedOutput, IoCompletionOutcome, IoCoordinationCompletion, IoRequest,
+        IoRequestId,
     },
     function_driver::system_driver::{
         get_system_function_output_sets,
@@ -140,7 +141,7 @@ struct IoResolveWireRequest {
 enum IoResolveWireResponse {
     Execute {
         input: Option<IoResolveWireInput>,
-        claim_id: u64,
+        claim_id: IoClaimId,
     },
     Completed {
         data: IoRemoteRef,
@@ -160,7 +161,7 @@ enum IoResolveWireInput {
 #[derive(Debug)]
 struct IoResolvedWireRequest {
     key: IoRequest,
-    claim_id: Option<u64>,
+    claim_id: Option<IoClaimId>,
     outputs: Result<Vec<IoRemoteRef>, String>,
 }
 
@@ -176,22 +177,18 @@ enum SharedIoResult {
 enum IoResolutionState {
     /// A worker executes the I/O; released if that worker restarts or stays disconnected.
     Running {
-        claim_id: u64,
+        claim_id: IoClaimId,
         node_id: u64,
         incarnation: u64,
         result: watch::Sender<Option<SharedIoResult>>,
     },
     /// A result for the claim is being logged durably; never released.
     Committing {
-        claim_id: u64,
+        claim_id: IoClaimId,
         result: watch::Sender<Option<SharedIoResult>>,
     },
     Completed(Vec<IoRemoteRef>),
-    Failed {
-        error: String,
-        /// Claim whose delivered outcome could not be logged. The worker keeps it journaled.
-        unpersisted_claim: Option<u64>,
-    },
+    Failed(String),
 }
 
 /// How the owner treats a result that a worker submits for a claim. A result is committed for
@@ -200,18 +197,16 @@ enum IoResolutionState {
 #[cfg(feature = "exactly-once")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IoCommitDecision {
-    Commit(u64),
+    Commit(IoClaimId),
     AlreadyCommitted,
     Rejected,
-    /// The result of this claim could not be logged. The worker keeps it journaled.
-    Unpersisted,
 }
 
-#[cfg(feature = "exactly-once")]
-fn io_completion_unpersisted_error() -> dandelion_commons::DError {
-    export_registry_error(
-        "Owner could not log the I/O completion, the worker keeps it in its journal",
-    )
+/// Local writes are assumed to succeed, so a failed one stops the node like a crash.
+#[cfg(feature = "at-least-once")]
+pub(crate) fn stop_on_storage_failure(context: &str, error: &dandelion_commons::DError) -> ! {
+    log::error!("{}: {}. Stopping the node.", context, error);
+    std::process::abort()
 }
 
 /// Either a decision, or the result channel of a commit of the same claim that is in progress.
@@ -227,12 +222,12 @@ enum IoCommitStart {
 struct IoCommitGuard {
     registry: ExportRegistry,
     key: Option<IoRequest>,
-    claim_id: u64,
+    claim_id: IoClaimId,
 }
 
 #[cfg(feature = "exactly-once")]
 impl IoCommitGuard {
-    fn new(registry: ExportRegistry, key: IoRequest, claim_id: u64) -> Self {
+    fn new(registry: ExportRegistry, key: IoRequest, claim_id: IoClaimId) -> Self {
         Self {
             registry,
             key: Some(key),
@@ -245,17 +240,7 @@ impl IoCommitGuard {
             .key
             .take()
             .expect("I/O commit guard holds its key until finished");
-        self.registry
-            .finish_io_commit(key, self.claim_id, outcome, false)
-    }
-
-    fn finish_unpersisted(mut self, error: String) -> DandelionResult<()> {
-        let key = self
-            .key
-            .take()
-            .expect("I/O commit guard holds its key until finished");
-        self.registry
-            .finish_io_commit(key, self.claim_id, Err(error), true)
+        self.registry.finish_io_commit(key, self.claim_id, outcome)
     }
 }
 
@@ -273,7 +258,7 @@ fn io_claim_lost_error() -> dandelion_commons::DError {
     export_registry_error("I/O claim was taken over by another worker")
 }
 
-#[cfg(feature = "exactly-once")]
+#[cfg(feature = "at-least-once")]
 async fn run_io_commit_task<T: Send + 'static>(
     commit: impl Future<Output = DandelionResult<T>> + Send + 'static,
 ) -> DandelionResult<T> {
@@ -321,8 +306,9 @@ fn new_incarnation() -> u64 {
 
 #[cfg(feature = "exactly-once")]
 enum RegistryIoResolution {
-    Execute(Option<IoRemoteRef>, u64),
+    Execute(Option<IoRemoteRef>, IoClaimId),
     Wait(watch::Receiver<Option<SharedIoResult>>),
+    WaitForReplay(watch::Receiver<bool>),
     Completed(IoRemoteRef),
     Failed(String),
 }
@@ -395,14 +381,34 @@ fn decode_io_resolve_request(bytes: &[u8]) -> Result<IoResolveWireRequest, Strin
     })
 }
 
+#[cfg(feature = "at-least-once")]
+impl From<IoClaimId> for crate::proto::IoClaimId {
+    fn from(claim: IoClaimId) -> Self {
+        Self {
+            owner_incarnation: claim.owner_incarnation,
+            sequence: claim.sequence,
+        }
+    }
+}
+
+#[cfg(feature = "at-least-once")]
+impl From<crate::proto::IoClaimId> for IoClaimId {
+    fn from(claim: crate::proto::IoClaimId) -> Self {
+        Self {
+            owner_incarnation: claim.owner_incarnation,
+            sequence: claim.sequence,
+        }
+    }
+}
+
 /// Owner-side wire encoding of `/io/resolve` replies to a remote worker.
 #[cfg(feature = "exactly-once")]
 fn encode_io_resolve_response(response: &IoResolveWireResponse) -> Vec<u8> {
     use crate::proto::{io_resolve_response, IoResolveExecuteNone, IoResolveRetry};
 
     let claim_id = match response {
-        IoResolveWireResponse::Execute { claim_id, .. } => *claim_id,
-        _ => 0,
+        IoResolveWireResponse::Execute { claim_id, .. } => Some(*claim_id),
+        _ => None,
     };
     let response = match response {
         // Winner, no input.
@@ -432,7 +438,7 @@ fn encode_io_resolve_response(response: &IoResolveWireResponse) -> Vec<u8> {
     };
     crate::proto::IoResolveResponse {
         response: Some(response),
-        claim_id,
+        claim_id: claim_id.map(Into::into),
     }
     .encode_to_vec()
 }
@@ -444,25 +450,28 @@ fn decode_io_resolve_response(bytes: &[u8]) -> Result<IoResolveWireResponse, Str
 
     let response = crate::proto::IoResolveResponse::decode(bytes)
         .map_err(|error| format!("Invalid I/O resolve response protobuf: {}", error))?;
-    let claim_id = response.claim_id;
+    let claim_id = response
+        .claim_id
+        .map(Into::into)
+        .ok_or("I/O grant missing claim ID");
     match response.response {
         // Winner, no input.
         Some(io_resolve_response::Response::ExecuteNone(_)) => Ok(IoResolveWireResponse::Execute {
             input: None,
-            claim_id,
+            claim_id: claim_id?,
         }),
         // Winner, input bytes inline.
         Some(io_resolve_response::Response::ExecuteInline(bytes)) => {
             Ok(IoResolveWireResponse::Execute {
                 input: Some(IoResolveWireInput::Inline(bytes)),
-                claim_id,
+                claim_id: claim_id?,
             })
         }
         // Winner, fetch input from a remote ref.
         Some(io_resolve_response::Response::ExecuteRemote(data)) => {
             Ok(IoResolveWireResponse::Execute {
                 input: Some(IoResolveWireInput::Remote(IoRemoteRef::from_proto(data)?)),
-                claim_id,
+                claim_id: claim_id?,
             })
         }
         // Already finished; output lives at this remote ref.
@@ -494,7 +503,7 @@ fn encode_io_resolved_request(request: &IoResolvedWireRequest) -> Result<Vec<u8>
     Ok(crate::proto::IoResolvedRequest {
         key: Some(proto_coordination_key(&request.key)?),
         outcome: Some(outcome),
-        claim_id: request.claim_id.unwrap_or(0),
+        claim_id: request.claim_id.map(Into::into),
     }
     .encode_to_vec())
 }
@@ -516,7 +525,7 @@ fn decode_io_resolved_request(bytes: &[u8]) -> Result<IoResolvedWireRequest, Str
     };
     Ok(IoResolvedWireRequest {
         key: coordination_key_from_proto(request.key.ok_or("I/O resolved missing key")?)?,
-        claim_id: (request.claim_id != 0).then_some(request.claim_id),
+        claim_id: request.claim_id.map(Into::into),
         outputs,
     })
 }
@@ -553,6 +562,10 @@ async fn registry_resolution_response(
         // Already finished; reuse the stored output.
         RegistryIoResolution::Completed(data) => IoResolveWireResponse::Completed { data },
         RegistryIoResolution::Failed(error) => IoResolveWireResponse::Failed(error),
+        RegistryIoResolution::WaitForReplay(mut replay) => {
+            let _ = replay.wait_for(|complete| *complete).await;
+            IoResolveWireResponse::Retry
+        }
         // hold this request until the winner publishes.
         RegistryIoResolution::Wait(mut receiver) => loop {
             if let Some(outcome) = receiver.borrow().clone() {
@@ -581,7 +594,7 @@ async fn registry_resolution_response(
 fn completion_record(
     key: &IoRequest,
     outputs: &[IoRemoteRef],
-    claim_id: Option<u64>,
+    claim_id: Option<IoClaimId>,
 ) -> IoCompletionRecord {
     let set_names = get_system_function_output_sets(key.function);
     IoCompletionRecord {
@@ -849,10 +862,20 @@ fn write_atomic_file_blocking(path: &Path, contents: &[u8], sync: bool) -> Dande
 
 #[cfg(feature = "at-least-once")]
 async fn write_checkpoint_atomic_file(path: &Path, contents: Vec<u8>) -> DandelionResult<Vec<u8>> {
+    write_durable_atomic_file(path, contents, SYNC_CHECKPOINT_FILES, SYNC_CHECKPOINT_FILES).await
+}
+
+#[cfg(feature = "at-least-once")]
+async fn write_durable_atomic_file(
+    path: &Path,
+    contents: Vec<u8>,
+    sync_file: bool,
+    sync_directory: bool,
+) -> DandelionResult<Vec<u8>> {
     let path = path.to_path_buf();
     run_blocking_file_io(move || {
-        write_atomic_file_blocking(&path, &contents, SYNC_CHECKPOINT_FILES)?;
-        if SYNC_CHECKPOINT_FILES {
+        write_atomic_file_blocking(&path, &contents, sync_file)?;
+        if sync_directory {
             sync_directory_blocking(
                 path.parent()
                     .expect("Durable export files always have a parent directory"),
@@ -943,9 +966,21 @@ async fn load_durable_exports(
         ))
     })? {
         let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str())
-            != Some(DURABLE_DATA_FILE_EXTENSION)
-        {
+        let extension = path.extension().and_then(|extension| extension.to_str());
+        if extension == Some("tmp") {
+            warn!("Removing interrupted write {} left by a crash", path.display());
+            if let Err(error) = fs::remove_file(&path).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(export_registry_error(format!(
+                        "Failed to remove interrupted write {}: {}",
+                        path.display(),
+                        error
+                    )));
+                }
+            }
+            continue;
+        }
+        if extension != Some(DURABLE_DATA_FILE_EXTENSION) {
             continue;
         }
         let Some(data_id) = path
@@ -985,7 +1020,38 @@ async fn load_durable_exports(
 }
 
 #[cfg(feature = "at-least-once")]
-async fn load_io_completion_journal(directory: &Path) -> DandelionResult<Vec<IoCompletionRecord>> {
+#[derive(Clone)]
+struct IoCompletionJournalEntry {
+    record: IoCompletionRecord,
+    discarded: bool,
+}
+
+#[cfg(feature = "at-least-once")]
+impl IoCompletionJournalEntry {
+    const DISCARD_PREFIX: &'static str = "discarded ";
+
+    fn parse(line: &str) -> DandelionResult<Option<Self>> {
+        let discarded_line = line.strip_prefix(Self::DISCARD_PREFIX);
+        Ok(parse_io_completion_line(discarded_line.unwrap_or(line))?.map(|record| Self {
+            record,
+            discarded: discarded_line.is_some(),
+        }))
+    }
+
+    fn format(&self) -> DandelionResult<String> {
+        let line = format_io_completion_line(&self.record)?;
+        if self.discarded {
+            Ok(format!("{}{}", Self::DISCARD_PREFIX, line))
+        } else {
+            Ok(line)
+        }
+    }
+}
+
+#[cfg(feature = "at-least-once")]
+async fn load_io_completion_journal(
+    directory: &Path,
+) -> DandelionResult<Vec<IoCompletionJournalEntry>> {
     let journal_path = directory.join(IO_COMPLETION_JOURNAL_FILE);
     let contents = match fs::read(&journal_path).await {
         Ok(contents) => contents,
@@ -1008,7 +1074,7 @@ async fn load_io_completion_journal(directory: &Path) -> DandelionResult<Vec<IoC
             let record = bytes
                 .strip_suffix(b"\n")
                 .and_then(|line| std::str::from_utf8(line).ok())
-                .and_then(|line| parse_io_completion_line(line).ok().flatten());
+                .and_then(|line| IoCompletionJournalEntry::parse(line).ok().flatten());
             if let Some(record) = record {
                 records.push(record);
             } else {
@@ -1034,7 +1100,7 @@ async fn load_io_completion_journal(directory: &Path) -> DandelionResult<Vec<IoC
         contents
             .lines()
             .map(|line| {
-                parse_io_completion_line(line)?.ok_or_else(|| {
+                IoCompletionJournalEntry::parse(line)?.ok_or_else(|| {
                     export_registry_error(format!(
                         "Invalid entry in IO completion journal {}",
                         journal_path.display()
@@ -1156,9 +1222,10 @@ struct ExportRegistryInner {
     #[cfg(feature = "at-least-once")]
     pending_durable_exports: BTreeMap<u64, PendingDurableExport>,
     #[cfg(feature = "at-least-once")]
-    pending_io_completions: Vec<IoCompletionRecord>,
+    pending_io_completions: Vec<IoCompletionJournalEntry>,
     #[cfg(all(feature = "at-least-once", feature = "timestamp"))]
-    pending_io_completion_recorders: HashMap<IoRequestId, dandelion_commons::records::Recorder>,
+    pending_io_completion_recorders:
+        HashMap<(IoRequestId, Option<IoClaimId>), dandelion_commons::records::Recorder>,
     #[cfg(feature = "exactly-once")]
     io_resolutions: HashMap<IoRequestId, IoResolutionState>,
     #[cfg(feature = "exactly-once")]
@@ -1167,6 +1234,10 @@ struct ExportRegistryInner {
     io_node_sessions: HashMap<u64, IoNodeSession>,
     #[cfg(feature = "exactly-once")]
     next_io_claim_id: u64,
+    #[cfg(feature = "exactly-once")]
+    recovering_workers: HashSet<u64>,
+    #[cfg(feature = "exactly-once")]
+    recovering_runs: HashSet<dandelion_commons::RunId>,
     #[cfg(feature = "at-least-once")]
     durable_store: Option<DurableExportStore>,
 }
@@ -1181,6 +1252,8 @@ pub struct ExportRegistry {
     pending_io_completions_changed: Arc<Notify>,
     #[cfg(feature = "at-least-once")]
     durable_io_lock: Arc<AsyncMutex<()>>,
+    #[cfg(feature = "exactly-once")]
+    io_replay_complete: Arc<watch::Sender<bool>>,
 }
 
 impl ExportRegistry {
@@ -1208,6 +1281,10 @@ impl ExportRegistry {
                 io_node_sessions: HashMap::new(),
                 #[cfg(feature = "exactly-once")]
                 next_io_claim_id: 1,
+                #[cfg(feature = "exactly-once")]
+                recovering_workers: HashSet::new(),
+                #[cfg(feature = "exactly-once")]
+                recovering_runs: HashSet::new(),
                 #[cfg(feature = "at-least-once")]
                 durable_store: None,
             })),
@@ -1215,6 +1292,8 @@ impl ExportRegistry {
             pending_io_completions_changed: Arc::new(Notify::new()),
             #[cfg(feature = "at-least-once")]
             durable_io_lock: Arc::new(AsyncMutex::new(())),
+            #[cfg(feature = "exactly-once")]
+            io_replay_complete: Arc::new(watch::Sender::new(true)),
         }
     }
 
@@ -1236,7 +1315,7 @@ impl ExportRegistry {
 
         let (durable_data, next_data_id, reserved_until) = load_durable_exports(&directory).await?;
         let pending_io_completions = load_io_completion_journal(&directory).await?;
-        Ok(Self {
+        let registry = Self {
             node_id,
             incarnation: new_incarnation(),
             empty_notifier: Arc::new(Notify::new()),
@@ -1256,6 +1335,10 @@ impl ExportRegistry {
                 io_node_sessions: HashMap::new(),
                 #[cfg(feature = "exactly-once")]
                 next_io_claim_id: 1,
+                #[cfg(feature = "exactly-once")]
+                recovering_workers: HashSet::new(),
+                #[cfg(feature = "exactly-once")]
+                recovering_runs: HashSet::new(),
                 durable_store: Some(DurableExportStore {
                     directory,
                     next_data_id,
@@ -1264,7 +1347,11 @@ impl ExportRegistry {
             })),
             pending_io_completions_changed: Arc::new(Notify::new()),
             durable_io_lock: Arc::new(AsyncMutex::new(())),
-        })
+            #[cfg(feature = "exactly-once")]
+            io_replay_complete: Arc::new(watch::Sender::new(true)),
+        };
+        registry.resume_io_completion_cleanup().await;
+        Ok(registry)
     }
 
     pub fn get_node_id(&self) -> u64 {
@@ -1334,6 +1421,7 @@ impl ExportRegistry {
                 ));
             }
         }
+        let recovering = inner.recovering_runs.contains(&key.id.run_id);
         match inner.io_resolutions.entry(key.id) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 if let Some(outputs) = recovered {
@@ -1346,8 +1434,16 @@ impl ExportRegistry {
                     entry.insert(IoResolutionState::Completed(outputs));
                     return Ok(RegistryIoResolution::Completed(output));
                 }
+                if recovering {
+                    return Ok(RegistryIoResolution::WaitForReplay(
+                        self.io_replay_complete.subscribe(),
+                    ));
+                }
                 // First live caller for this key wins and later callers wait on this channel.
-                let claim_id = inner.next_io_claim_id;
+                let claim_id = IoClaimId {
+                    owner_incarnation: self.incarnation,
+                    sequence: inner.next_io_claim_id,
+                };
                 inner.next_io_claim_id += 1;
                 let (result, _) = watch::channel(None);
                 entry.insert(IoResolutionState::Running {
@@ -1374,7 +1470,7 @@ impl ExportRegistry {
                             set_index
                         ))
                     }),
-                IoResolutionState::Failed { error, .. } => {
+                IoResolutionState::Failed(error) => {
                     Ok(RegistryIoResolution::Failed(error.clone()))
                 }
             },
@@ -1388,7 +1484,7 @@ impl ExportRegistry {
     async fn begin_io_commit(
         &self,
         key: &IoRequest,
-        claim_id: Option<u64>,
+        claim_id: Option<IoClaimId>,
         outcome: &Result<Vec<IoRemoteRef>, String>,
     ) -> DandelionResult<IoCommitDecision> {
         loop {
@@ -1405,20 +1501,26 @@ impl ExportRegistry {
     fn try_begin_io_commit(
         &self,
         key: &IoRequest,
-        claim_id: Option<u64>,
+        claim_id: Option<IoClaimId>,
         outcome: &Result<Vec<IoRemoteRef>, String>,
     ) -> DandelionResult<IoCommitStart> {
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
         if inner.cancelled_io_runs.contains(&key.id.run_id) {
-            return Err(export_registry_error(
-                "Cannot publish a cancelled I/O invocation",
-            ));
+            return Ok(IoCommitStart::Decided(IoCommitDecision::Rejected));
         }
         let decision = match inner.io_resolutions.get(&key.id) {
+            None if outcome.is_err()
+                && claim_id.is_some_and(|claim| claim.owner_incarnation != self.incarnation) =>
+            {
+                IoCommitDecision::Rejected
+            }
             None => {
                 let claim_id = claim_id.unwrap_or_else(|| {
-                    let claim_id = inner.next_io_claim_id;
+                    let claim_id = IoClaimId {
+                        owner_incarnation: self.incarnation,
+                        sequence: inner.next_io_claim_id,
+                    };
                     inner.next_io_claim_id += 1;
                     claim_id
                 });
@@ -1457,13 +1559,8 @@ impl ExportRegistry {
                 Ok(submitted) if submitted == outputs => IoCommitDecision::AlreadyCommitted,
                 _ => IoCommitDecision::Rejected,
             },
-            Some(IoResolutionState::Failed {
-                unpersisted_claim, ..
-            }) => match outcome {
+            Some(IoResolutionState::Failed(_)) => match outcome {
                 Err(_) => IoCommitDecision::AlreadyCommitted,
-                Ok(_) if unpersisted_claim.is_some() && *unpersisted_claim == claim_id => {
-                    IoCommitDecision::Unpersisted
-                }
                 Ok(_) => IoCommitDecision::Rejected,
             },
         };
@@ -1475,9 +1572,8 @@ impl ExportRegistry {
     fn finish_io_commit(
         &self,
         key: IoRequest,
-        claim_id: u64,
+        claim_id: IoClaimId,
         outcome: Result<Vec<IoRemoteRef>, String>,
-        unpersisted: bool,
     ) -> DandelionResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.cancelled_io_runs.contains(&key.id.run_id) {
@@ -1498,10 +1594,7 @@ impl ExportRegistry {
                 SharedIoResult::Completed(outputs),
             ),
             Err(error) => (
-                IoResolutionState::Failed {
-                    error: error.clone(),
-                    unpersisted_claim: unpersisted.then_some(claim_id),
-                },
+                IoResolutionState::Failed(error.clone()),
                 SharedIoResult::Failed(error),
             ),
         };
@@ -1515,12 +1608,11 @@ impl ExportRegistry {
 
     /// Gives up a commit whose outcome was not accepted, so that waiters elect a new winner.
     #[cfg(feature = "exactly-once")]
-    fn abort_io_commit(&self, key: &IoRequest, claim_id: u64) {
+    fn abort_io_commit(&self, key: &IoRequest, claim_id: IoClaimId) {
         let mut inner = self.inner.lock().unwrap();
         if matches!(
             inner.io_resolutions.get(&key.id),
-            Some(IoResolutionState::Committing { claim_id: committing_claim, .. })
-                if *committing_claim == claim_id
+            Some(IoResolutionState::Committing { claim_id: pending, .. }) if *pending == claim_id
         ) {
             if let Some(IoResolutionState::Committing { result, .. }) =
                 inner.io_resolutions.remove(&key.id)
@@ -1534,7 +1626,7 @@ impl ExportRegistry {
     fn publish_io_resolution_inner(
         &self,
         key: IoRequest,
-        claim_id: Option<u64>,
+        claim_id: Option<IoClaimId>,
         outcome: Result<Vec<IoRemoteRef>, String>,
     ) -> DandelionResult<IoCommitDecision> {
         let IoCommitStart::Decided(decision) =
@@ -1545,7 +1637,7 @@ impl ExportRegistry {
             ));
         };
         if let IoCommitDecision::Commit(claim_id) = decision {
-            self.finish_io_commit(key, claim_id, outcome, false)?;
+            self.finish_io_commit(key, claim_id, outcome)?;
         }
         Ok(decision)
     }
@@ -1556,7 +1648,7 @@ impl ExportRegistry {
     async fn commit_delivered_io_resolution(
         &self,
         key: IoRequest,
-        claim_id: Option<u64>,
+        claim_id: Option<IoClaimId>,
         outcome: Result<Vec<IoRemoteRef>, String>,
     ) -> DandelionResult<IoCommitDecision> {
         let registry = self.clone();
@@ -1572,7 +1664,7 @@ impl ExportRegistry {
     async fn run_delivered_io_commit(
         &self,
         key: IoRequest,
-        claim_id: Option<u64>,
+        claim_id: Option<IoClaimId>,
         outcome: Result<Vec<IoRemoteRef>, String>,
     ) -> DandelionResult<IoCommitDecision> {
         let decision = self.begin_io_commit(&key, claim_id, &outcome).await?;
@@ -1586,15 +1678,10 @@ impl ExportRegistry {
             match accept_delivered_io_completion_record(&record).await {
                 Ok(IoCompletionDisposition::Retain) => (),
                 Ok(IoCompletionDisposition::Delete) => return Ok(IoCommitDecision::Rejected),
-                Err(error) => {
-                    // A new winner could repeat the external request, so fail the invocation.
-                    warn!(
-                        "Failed to log the delivered completion of I/O request {:?}, failing the invocation: {:?}",
-                        key.id, error
-                    );
-                    commit.finish_unpersisted(error.to_string())?;
-                    return Ok(IoCommitDecision::Unpersisted);
-                }
+                Err(error) => stop_on_storage_failure(
+                    &format!("Failed to log the I/O completion of {:?}", key.id),
+                    &error,
+                ),
             }
         }
         commit.finish(outcome)?;
@@ -1605,10 +1692,10 @@ impl ExportRegistry {
     async fn commit_local_io_resolution(
         &self,
         key: IoRequest,
-        claim_id: Option<u64>,
+        claim_id: Option<IoClaimId>,
         outcome: Result<Vec<IoRemoteRef>, String>,
         recorder: Option<dandelion_commons::records::Recorder>,
-    ) -> DandelionResult<Option<dandelion_commons::DError>> {
+    ) -> DandelionResult<()> {
         let registry = self.clone();
         run_io_commit_task(async move {
             registry
@@ -1622,14 +1709,14 @@ impl ExportRegistry {
     async fn run_local_io_commit(
         &self,
         key: IoRequest,
-        claim_id: Option<u64>,
+        claim_id: Option<IoClaimId>,
         outcome: Result<Vec<IoRemoteRef>, String>,
         mut recorder: Option<dandelion_commons::records::Recorder>,
-    ) -> DandelionResult<Option<dandelion_commons::DError>> {
+    ) -> DandelionResult<()> {
         let claim_id = match self.begin_io_commit(&key, claim_id, &outcome).await? {
             IoCommitDecision::Commit(claim_id) => claim_id,
-            IoCommitDecision::AlreadyCommitted => return Ok(None),
-            IoCommitDecision::Rejected | IoCommitDecision::Unpersisted => {
+            IoCommitDecision::AlreadyCommitted => return Ok(()),
+            IoCommitDecision::Rejected => {
                 warn!("Coordinated I/O result was rejected, its claim was taken over");
                 return Err(io_claim_lost_error());
             }
@@ -1637,7 +1724,7 @@ impl ExportRegistry {
         let commit = IoCommitGuard::new(self.clone(), key.clone(), claim_id);
         let Ok(outputs) = &outcome else {
             commit.finish(outcome)?;
-            return Ok(None);
+            return Ok(());
         };
         // skip journal entry for local owner
         let record = completion_record(&key, outputs, Some(claim_id));
@@ -1650,27 +1737,59 @@ impl ExportRegistry {
         }
         match approval {
             Ok(IoCompletionDisposition::Retain) => {
-                commit.finish(outcome)?;
-                Ok(None)
+                commit.finish(outcome)
             }
             Ok(IoCompletionDisposition::Delete) => {
                 drop(commit);
                 warn!("Coordinated I/O result was rejected, its claim was taken over");
                 Err(io_claim_lost_error())
             }
-            Err(error) => {
-                commit.finish(Err(error.to_string()))?;
-                Ok(Some(error))
+            Err(error) => stop_on_storage_failure(
+                &format!("Failed to log the I/O completion of {:?}", key.id),
+                &error,
+            ),
+        }
+    }
+
+    /// Identifies the workers that may hold outcomes for runs recovered at startup.
+    #[cfg(feature = "exactly-once")]
+    pub fn prepare_io_recovery(
+        &self,
+        workers: impl IntoIterator<Item = u64>,
+        runs: impl IntoIterator<Item = dandelion_commons::RunId>,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.recovering_workers.extend(workers);
+        if !inner.recovering_workers.is_empty() {
+            inner.recovering_runs.extend(runs);
+            self.io_replay_complete.send_replace(false);
+        }
+    }
+
+    #[cfg(feature = "exactly-once")]
+    pub async fn finish_io_recovery_on_timeout(&self, timeout: std::time::Duration) {
+        let mut replay = self.io_replay_complete.subscribe();
+        if tokio::time::timeout(timeout, replay.wait_for(|complete| *complete))
+            .await
+            .is_err()
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.recovering_workers.is_empty() {
+                warn!(
+                    "Timed out waiting for I/O replay from {:?}",
+                    inner.recovering_workers
+                );
+                inner.recovering_workers.clear();
+                inner.recovering_runs.clear();
+                self.io_replay_complete.send_replace(true);
             }
         }
     }
 
-    /// Marks a worker connection as active and returns the token identifying this session.
-    /// A different incarnation means the worker restarted, so its old claims are released at once.
+    /// Returns the queue session and the worker incarnation superseded by this connection.
     #[cfg(feature = "exactly-once")]
-    pub fn io_node_connected(&self, node_id: u64, incarnation: u64) -> u64 {
-        let mut guard = self.inner.lock().unwrap();
-        let inner = &mut *guard;
+    pub(crate) fn io_node_connected(&self, node_id: u64, incarnation: u64) -> (u64, Option<u64>) {
+        let mut inner = self.inner.lock().unwrap();
         let session = inner
             .io_node_sessions
             .entry(node_id)
@@ -1680,20 +1799,38 @@ impl ExportRegistry {
                 connected: false,
                 expired: false,
             });
-        if session.incarnation != incarnation {
-            log::info!(
-                "Worker node {} restarted, releasing the running I/O of its previous incarnation",
-                node_id
-            );
-            session.incarnation = incarnation;
-            release_running_io_claims(&mut inner.io_resolutions, node_id, |worker_incarnation| {
-                worker_incarnation != incarnation
-            });
-        }
+        let previous_incarnation =
+            (session.incarnation != incarnation).then_some(session.incarnation);
+        session.incarnation = incarnation;
         session.token += 1;
         session.connected = true;
         session.expired = false;
-        session.token
+        (session.token, previous_incarnation)
+    }
+
+    #[cfg(feature = "exactly-once")]
+    pub(crate) fn complete_io_replay(&self, node_id: u64, token: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(session) = inner
+            .io_node_sessions
+            .get(&node_id)
+            .filter(|session| session.connected && session.token == token)
+        else {
+            return;
+        };
+        let incarnation = session.incarnation;
+        release_running_io_claims(&mut inner.io_resolutions, node_id, |old| old != incarnation);
+        if inner.recovering_workers.remove(&node_id) && inner.recovering_workers.is_empty() {
+            inner.recovering_runs.clear();
+            self.io_replay_complete.send_replace(true);
+        }
+    }
+
+    /// Releases claims of a superseded worker incarnation after its replay deadline.
+    #[cfg(feature = "exactly-once")]
+    pub(crate) fn expire_previous_io_claims(&self, node_id: u64, incarnation: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        release_running_io_claims(&mut inner.io_resolutions, node_id, |old| old == incarnation);
     }
 
     /// Marks a worker session as disconnected. Returns false if a newer session already replaced it.
@@ -1714,10 +1851,9 @@ impl ExportRegistry {
     pub fn expire_io_node(&self, node_id: u64, token: u64) {
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
-        let incarnation = match inner.io_node_sessions.get_mut(&node_id) {
+        match inner.io_node_sessions.get_mut(&node_id) {
             Some(session) if session.token == token && !session.connected => {
                 session.expired = true;
-                session.incarnation
             }
             _ => return,
         };
@@ -1725,9 +1861,7 @@ impl ExportRegistry {
             "Worker node {} did not reconnect in time, releasing its running I/O",
             node_id
         );
-        release_running_io_claims(&mut inner.io_resolutions, node_id, |worker_incarnation| {
-            worker_incarnation == incarnation
-        });
+        release_running_io_claims(&mut inner.io_resolutions, node_id, |_| true);
     }
 
     /// Owner side of a journaled worker completion delivered over the queue connection.
@@ -1743,7 +1877,7 @@ impl ExportRegistry {
             .next()
             .ok_or_else(|| export_registry_error("IO completion has no output item"))?;
         let coordination_key = IoRequest {
-            id: record.request_id()?,
+            id: record.id.clone(),
             function: record.function,
             identifier: item.identifier.clone(),
             item_key: item.key,
@@ -1782,7 +1916,6 @@ impl ExportRegistry {
                     IoCompletionDisposition::Retain
                 }
                 IoCommitDecision::Rejected => IoCompletionDisposition::Delete,
-                IoCommitDecision::Unpersisted => return Err(io_completion_unpersisted_error()),
             },
         )
     }
@@ -2181,7 +2314,9 @@ impl ExportRegistry {
             }
             // Already queued for delivery; caller should drop duplicate exports.
             for pending in &inner.pending_io_completions {
-                if pending.request_id()? == record_key {
+                if pending.record.request_id()? == record_key
+                    && pending.record.claim_id == record.claim_id
+                {
                     if let Some(recorder) = recorder.as_mut() {
                         recorder.record(dandelion_commons::records::RecordPoint::IoJournalScanEnd);
                     }
@@ -2193,7 +2328,10 @@ impl ExportRegistry {
             }
             // Rewrite the whole journal: append is not crash-safe without rewriting.
             let mut pending_io_completions = inner.pending_io_completions.clone();
-            pending_io_completions.push(record.clone());
+            pending_io_completions.push(IoCompletionJournalEntry {
+                record: record.clone(),
+                discarded: false,
+            });
             (journal_path, pending_io_completions)
         };
         if let Some(recorder) = recorder.as_mut() {
@@ -2201,7 +2339,7 @@ impl ExportRegistry {
         }
         let serialization_result = pending_io_completions
             .iter()
-            .map(format_io_completion_line)
+            .map(IoCompletionJournalEntry::format)
             .collect::<DandelionResult<String>>();
         if let Some(recorder) = recorder.as_mut() {
             recorder.record(dandelion_commons::records::RecordPoint::IoPayloadEncodeEnd);
@@ -2225,7 +2363,7 @@ impl ExportRegistry {
         if let Some(recorder) = recorder {
             inner
                 .pending_io_completion_recorders
-                .insert(record_key, recorder);
+                .insert((record_key, record.claim_id), recorder);
         }
         drop(inner);
         // Wake the queue delivery loop so it can send this record to the owner.
@@ -2233,21 +2371,37 @@ impl ExportRegistry {
         Ok(true)
     }
 
+    #[cfg(feature = "exactly-once")]
+    pub(crate) async fn lock_pending_io_completions(
+        &self,
+    ) -> (tokio::sync::OwnedMutexGuard<()>, Vec<IoCompletionRecord>) {
+        let guard = self.durable_io_lock.clone().lock_owned().await;
+        (guard, self.pending_io_completion_records())
+    }
+
     #[cfg(feature = "at-least-once")]
     pub fn pending_io_completion_records(&self) -> Vec<IoCompletionRecord> {
-        self.inner.lock().unwrap().pending_io_completions.clone()
+        self.inner
+            .lock()
+            .unwrap()
+            .pending_io_completions
+            .iter()
+            .filter(|entry| !entry.discarded)
+            .map(|entry| entry.record.clone())
+            .collect()
     }
 
     #[cfg(all(feature = "at-least-once", feature = "timestamp"))]
     pub fn pending_io_completion_recorder(
         &self,
         completion_key: &IoRequestId,
+        claim_id: Option<IoClaimId>,
     ) -> Option<dandelion_commons::records::Recorder> {
         self.inner
             .lock()
             .unwrap()
             .pending_io_completion_recorders
-            .get(completion_key)
+            .get(&(completion_key.clone(), claim_id))
             .cloned()
     }
 
@@ -2256,73 +2410,138 @@ impl ExportRegistry {
         self.pending_io_completions_changed.notified().await;
     }
 
-    /// Removes a completion from the durable delivery journal after the owner has acknowledged
-    /// persisting it. Durable output data remains available for subsequent `RemoteData` reads.
+    /// Removes the journal entry while preserving the outputs accepted by the owner.
     #[cfg(feature = "at-least-once")]
     pub async fn acknowledge_io_completion(
         &self,
         completion_key: &IoRequestId,
+        claim_id: Option<IoClaimId>,
     ) -> DandelionResult<bool> {
-        let _io_guard = self.durable_io_lock.lock().await;
-        let (journal_path, pending_io_completions) = {
-            let inner = self.inner.lock().unwrap();
-            let mut record_index = None;
-            for (index, record) in inner.pending_io_completions.iter().enumerate() {
-                if record.request_id()? == *completion_key {
-                    record_index = Some(index);
-                    break;
-                }
-            }
-            let Some(record_index) = record_index else {
-                return Ok(false);
-            };
-            let store = inner.durable_store.as_ref().ok_or_else(|| {
-                export_registry_error(
-                    "Cannot acknowledge an IO completion in an in-memory-only export registry",
-                )
-            })?;
-            let journal_path = store.directory.join(IO_COMPLETION_JOURNAL_FILE);
-            let mut pending_io_completions = inner.pending_io_completions.clone();
-            pending_io_completions.remove(record_index);
-            (journal_path, pending_io_completions)
-        };
-        let journal_contents = pending_io_completions
-            .iter()
-            .map(format_io_completion_line)
-            .collect::<DandelionResult<String>>()?;
-        write_checkpoint_atomic_file(&journal_path, journal_contents.into_bytes()).await?;
-        let mut inner = self.inner.lock().unwrap();
-        inner.pending_io_completions = pending_io_completions;
-        #[cfg(feature = "timestamp")]
-        inner.pending_io_completion_recorders.remove(completion_key);
-        Ok(true)
+        self.apply_io_completion_ack(completion_key, claim_id, IoCompletionDisposition::Retain)
+            .await
     }
 
     #[cfg(feature = "at-least-once")]
     pub async fn apply_io_completion_ack(
         &self,
         completion_key: &IoRequestId,
+        claim_id: Option<IoClaimId>,
         disposition: IoCompletionDisposition,
     ) -> DandelionResult<bool> {
-        if disposition == IoCompletionDisposition::Delete {
-            let record = {
-                let inner = self.inner.lock().unwrap();
-                inner
-                    .pending_io_completions
-                    .iter()
-                    .find(|record| record.request_id().is_ok_and(|key| key == *completion_key))
-                    .cloned()
+        let registry = self.clone();
+        let completion_key = completion_key.clone();
+        run_io_commit_task(async move {
+            registry
+                .apply_io_completion_ack_inner(&completion_key, claim_id, disposition)
+                .await
+        })
+        .await
+    }
+
+    #[cfg(feature = "at-least-once")]
+    async fn apply_io_completion_ack_inner(
+        &self,
+        completion_key: &IoRequestId,
+        claim_id: Option<IoClaimId>,
+        disposition: IoCompletionDisposition,
+    ) -> DandelionResult<bool> {
+        let _io_guard = self.durable_io_lock.lock().await;
+        let (journal_path, mut entries, index) = {
+            let inner = self.inner.lock().unwrap();
+            let Some(index) = inner.pending_io_completions.iter().position(|entry| {
+                entry.record.claim_id == claim_id && entry.record.id == *completion_key
+            }) else {
+                return Ok(false);
             };
-            if let Some(record) = record {
-                for output in record.outputs {
-                    for item in output.items {
-                        let IoCompletionData::Remote { data_id, .. } = item.location;
-                        self.delete_durable_exported_data(data_id).await?;
-                    }
+            let store = inner.durable_store.as_ref().ok_or_else(|| {
+                export_registry_error("Cannot acknowledge an IO completion without durable storage")
+            })?;
+            (
+                store.directory.join(IO_COMPLETION_JOURNAL_FILE),
+                inner.pending_io_completions.clone(),
+                index,
+            )
+        };
+
+        if !entries[index].discarded && disposition == IoCompletionDisposition::Delete {
+            entries[index].discarded = true;
+            // A crash after this write leaves an entry for cleanup, never one for replay.
+            self.replace_io_completion_journal(&journal_path, entries.clone(), true)
+                .await?;
+        }
+        let entry = entries.remove(index);
+        let discarded = entry.discarded;
+        if discarded {
+            for item in entry
+                .record
+                .outputs
+                .into_iter()
+                .flat_map(|output| output.items)
+            {
+                let IoCompletionData::Remote { node_id, data_id, .. } = item.location;
+                if node_id == self.node_id {
+                    self.delete_durable_exported_data_locked(data_id).await?;
                 }
             }
+            if !SYNC_CHECKPOINT_FILES {
+                let directory = journal_path.parent().unwrap().to_path_buf();
+                run_blocking_file_io(move || sync_directory_blocking(&directory)).await?;
+            }
         }
-        self.acknowledge_io_completion(completion_key).await
+        // A lost removal only causes a redelivery, so the directory needs no sync.
+        self.replace_io_completion_journal(&journal_path, entries, false)
+            .await?;
+        #[cfg(feature = "timestamp")]
+        self.inner
+            .lock()
+            .unwrap()
+            .pending_io_completion_recorders
+            .remove(&(completion_key.clone(), claim_id));
+        Ok(true)
+    }
+
+    /// Called with the durable I/O lock held.
+    #[cfg(feature = "at-least-once")]
+    async fn replace_io_completion_journal(
+        &self,
+        path: &Path,
+        entries: Vec<IoCompletionJournalEntry>,
+        durable: bool,
+    ) -> DandelionResult<()> {
+        let contents = entries
+            .iter()
+            .map(IoCompletionJournalEntry::format)
+            .collect::<DandelionResult<String>>()?;
+        write_durable_atomic_file(
+            path,
+            contents.into_bytes(),
+            durable || SYNC_CHECKPOINT_FILES,
+            durable,
+        )
+        .await?;
+        self.inner.lock().unwrap().pending_io_completions = entries;
+        Ok(())
+    }
+
+    #[cfg(feature = "at-least-once")]
+    async fn resume_io_completion_cleanup(&self) {
+        let discarded = self
+            .inner
+            .lock()
+            .unwrap()
+            .pending_io_completions
+            .iter()
+            .filter(|entry| entry.discarded)
+            .map(|entry| (entry.record.id.clone(), entry.record.claim_id))
+            .collect::<Vec<_>>();
+        for (key, claim_id) in discarded {
+            if let Err(error) = self
+                .apply_io_completion_ack(&key, claim_id, IoCompletionDisposition::Delete)
+                .await
+            {
+                warn!("Could not finish cleaning up discarded I/O output: {}", error);
+            }
+        }
     }
 
     fn get_exported_data(&self, data_id: u64) -> DandelionResult<ExportedData> {
@@ -2413,11 +2632,16 @@ impl ExportRegistry {
     /// delayed or duplicate reference-drop messages remain idempotent.
     #[cfg(feature = "at-least-once")]
     pub async fn delete_durable_exported_data(&self, data_id: u64) -> DandelionResult<()> {
+        let _io_guard = self.durable_io_lock.lock().await;
+        self.delete_durable_exported_data_locked(data_id).await
+    }
+
+    #[cfg(feature = "at-least-once")]
+    async fn delete_durable_exported_data_locked(&self, data_id: u64) -> DandelionResult<()> {
         debug!(
             "Deleting durable exported data: node_id={}, data_id={}",
             self.node_id, data_id
         );
-        let _io_guard = self.durable_io_lock.lock().await;
         let (data_path, directory) = {
             let inner = self.inner.lock().unwrap();
             if !inner.durable_data.contains_key(&data_id) {
@@ -2435,13 +2659,15 @@ impl ExportRegistry {
                 store.directory.clone(),
             )
         };
-        fs::remove_file(&data_path).await.map_err(|err| {
-            export_registry_error(format!(
-                "Failed to delete durable export {}: {}",
-                data_path.display(),
-                err
-            ))
-        })?;
+        if let Err(error) = fs::remove_file(&data_path).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(export_registry_error(format!(
+                    "Failed to delete durable export {}: {}",
+                    data_path.display(),
+                    error
+                )));
+            }
+        }
         sync_checkpoint_directory(&directory).await?;
         let mut inner = self.inner.lock().unwrap();
         inner.durable_data.remove(&data_id);
@@ -3009,15 +3235,8 @@ impl RemoteDataClient for HttpRemoteDataClient {
             if completion.owner_node_id == self.local_registry.node_id {
                 let disposition = accept_delivered_io_completion_record(&record).await?;
                 self.local_registry
-                    .acknowledge_io_completion(&record.request_id()?)
+                    .apply_io_completion_ack(&record.request_id()?, record.claim_id, disposition)
                     .await?;
-                if disposition == IoCompletionDisposition::Delete {
-                    for output in exported {
-                        self.local_registry
-                            .delete_durable_exported_data(output.data_id)
-                            .await?;
-                    }
-                }
             }
             Ok(())
         })
@@ -3172,7 +3391,7 @@ impl RemoteDataClient for HttpRemoteDataClient {
             };
 
             if completion.owner_node_id == self.local_registry.node_id {
-                let commit = self
+                let publish = self
                     .local_registry
                     .commit_local_io_resolution(
                         completion.key,
@@ -3181,20 +3400,6 @@ impl RemoteDataClient for HttpRemoteDataClient {
                         recorder.clone(),
                     )
                     .await;
-                let publish = match commit {
-                    Ok(Some(error)) => {
-                        for data_id in &exported_data_ids {
-                            let _ = self
-                                .local_registry
-                                .delete_durable_exported_data(*data_id)
-                                .await;
-                        }
-                        completion_error = Some(error);
-                        Ok(())
-                    }
-                    Ok(None) => Ok(()),
-                    Err(error) => Err(error),
-                };
                 if let Some(batch_id) = export_batch_id {
                     self.local_registry.finish_durable_export_batch(batch_id);
                 }
@@ -3265,16 +3470,11 @@ impl RemoteDataClient for HttpRemoteDataClient {
                     ))
                 }
             };
-            let (rejected, unpersisted) = loop {
+            let rejected = loop {
                 match self.client.post(&url).body(body.clone()).send().await {
-                    Ok(response) if response.status().is_success() => break (false, false),
+                    Ok(response) if response.status().is_success() => break false,
                     Ok(response) if response.status() == reqwest::StatusCode::CONFLICT => {
-                        break (true, false)
-                    }
-                    Ok(response)
-                        if response.status() == reqwest::StatusCode::INSUFFICIENT_STORAGE =>
-                    {
-                        break (false, true)
+                        break true
                     }
                     Ok(response) => warn!(
                         "Owner rejected coordinated I/O completion with {}, retrying",
@@ -3296,15 +3496,12 @@ impl RemoteDataClient for HttpRemoteDataClient {
                     self.local_registry
                         .apply_io_completion_ack(
                             &record.request_id()?,
+                            record.claim_id,
                             IoCompletionDisposition::Delete,
                         )
                         .await?;
                 }
                 return Err(io_claim_lost_error());
-            }
-            if unpersisted {
-                warn!("Owner could not log the coordinated I/O result, keeping it journaled");
-                return Err(io_completion_unpersisted_error());
             }
             if let Some(record) = delivery_record {
                 if let Some(recorder) = recorder.as_mut() {
@@ -3312,7 +3509,7 @@ impl RemoteDataClient for HttpRemoteDataClient {
                         .record(dandelion_commons::records::RecordPoint::IoAcknowledgementStart);
                 }
                 self.local_registry
-                    .acknowledge_io_completion(&record.request_id()?)
+                    .acknowledge_io_completion(&record.request_id()?, record.claim_id)
                     .await?;
                 if let Some(recorder) = recorder.as_mut() {
                     recorder.record(dandelion_commons::records::RecordPoint::IoAcknowledgementEnd);
@@ -3459,13 +3656,6 @@ async fn handle_io_resolved(
                 "I/O claim was taken over by another worker".to_string(),
             ));
             *response.status_mut() = StatusCode::CONFLICT;
-            Ok(response)
-        }
-        Ok(IoCommitDecision::Unpersisted) => {
-            let mut response = Response::new(ExportedBody::new_error(
-                io_completion_unpersisted_error().to_string(),
-            ));
-            *response.status_mut() = StatusCode::INSUFFICIENT_STORAGE;
             Ok(response)
         }
         Err(error) => bad_request(format!("Failed to commit I/O completion: {}", error)),
@@ -3703,7 +3893,7 @@ mod checkpoint_tests {
             .unwrap()
     }
 
-    fn completed_test_output(value: u8) -> IoCompletedOutput {
+    pub(super) fn completed_test_output(value: u8) -> IoCompletedOutput {
         let bytes = vec![value];
         IoCompletedOutput {
             item: DataItem {
@@ -3777,7 +3967,7 @@ mod checkpoint_tests {
         (key, remote.data_id)
     }
 
-    async fn registry_for_test(name: &str) -> (PathBuf, ExportRegistry) {
+    pub(super) async fn registry_for_test(name: &str) -> (PathBuf, ExportRegistry) {
         let root = std::env::temp_dir().join(format!("dandelion-{name}-{}", RunId::now_v7()));
         let registry = ExportRegistry::with_durable_storage(7, &root)
             .await
@@ -3798,6 +3988,7 @@ mod checkpoint_tests {
             b"not a record\n".to_vec(),
             vec![0xff, b'\n'],
             b"event=unknown\n".to_vec(),
+            valid.replace("function=HTTP", "function=unknown").into_bytes(),
         ] {
             let mut bytes = valid.as_bytes().to_vec();
             bytes.extend_from_slice(&damaged);
@@ -3813,7 +4004,7 @@ mod checkpoint_tests {
                 assert_eq!(loaded.len(), 2);
                 assert!(loaded
                     .iter()
-                    .all(|record| record.request_id().unwrap() == key));
+                    .all(|entry| entry.record.request_id().unwrap() == key));
                 // Startup uses the same tolerant loader.
                 let restored = ExportRegistry::with_durable_storage(7, &root)
                     .await
@@ -3843,7 +4034,7 @@ mod checkpoint_tests {
         let (key, _) = pending_completion(&registry).await;
         let records = load_io_completion_journal(&directory).await.unwrap();
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].request_id().unwrap(), key);
+        assert_eq!(records[0].record.request_id().unwrap(), key);
         fs::remove_dir_all(root).await.unwrap();
     }
 
@@ -3852,7 +4043,7 @@ mod checkpoint_tests {
         let (root, registry) = registry_for_test("alo-delete-ack").await;
         let (key, data_id) = pending_completion(&registry).await;
         assert!(registry
-            .apply_io_completion_ack(&key, IoCompletionDisposition::Delete)
+            .apply_io_completion_ack(&key, None, IoCompletionDisposition::Delete)
             .await
             .unwrap());
         assert!(registry.pending_io_completion_records().is_empty());
@@ -3861,11 +4052,85 @@ mod checkpoint_tests {
     }
 
     #[tokio::test]
+    async fn restart_finishes_discarded_cleanup_without_replaying_the_losing_claim() {
+        let (root, registry) = registry_for_test("discarded-claim-cleanup").await;
+        let (key, losing_data) = pending_completion(&registry).await;
+        let mut winner = registry.pending_io_completion_records().pop().unwrap();
+        let winning_claim = IoClaimId {
+            owner_incarnation: 2,
+            sequence: 1,
+        };
+        let winning_data = insert_test_export(&registry, 2).await.data_id;
+        winner.claim_id = Some(winning_claim);
+        winner.outputs[0].items[0].location = IoCompletionData::Remote {
+            node_id: registry.node_id,
+            data_id: winning_data,
+            size: 1,
+        };
+        assert!(registry
+            .append_io_completion_record(&winner, None)
+            .await
+            .unwrap());
+
+        // Interrupt cleanup after journaling the discard decision but before removing the file.
+        let directory = root.join(registry.node_id.to_string());
+        let path = durable_data_path(&directory, losing_data);
+        let bytes = fs::read(&path).await.unwrap();
+        fs::remove_file(&path).await.unwrap();
+        fs::create_dir(&path).await.unwrap();
+        assert!(registry
+            .apply_io_completion_ack(&key, None, IoCompletionDisposition::Delete)
+            .await
+            .is_err());
+        let journal = load_io_completion_journal(&directory).await.unwrap();
+        assert!(journal[0].discarded);
+        assert_eq!(registry.pending_io_completion_records().len(), 1);
+        fs::remove_dir(&path).await.unwrap();
+        fs::write(&path, bytes).await.unwrap();
+        let node_id = registry.node_id;
+        drop(registry);
+
+        let restored = ExportRegistry::with_durable_storage(node_id, &root)
+            .await
+            .unwrap();
+        assert!(!fs::try_exists(&path).await.unwrap());
+        assert!(restored.fetch_context(winning_data).is_ok());
+        let journal = load_io_completion_journal(&directory).await.unwrap();
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].record.claim_id, Some(winning_claim));
+        assert!(!journal[0].discarded);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_removes_interrupted_atomic_writes() {
+        let (root, registry) = registry_for_test("interrupted-writes").await;
+        let node_id = registry.node_id;
+        let directory = root.join(node_id.to_string());
+        let leftovers = [
+            directory.join(format!("{}.data.tmp", DURABLE_DATA_ID_START + 100)),
+            directory.join(format!("{IO_COMPLETION_JOURNAL_FILE}.tmp")),
+        ];
+        for path in &leftovers {
+            fs::write(path, b"partial").await.unwrap();
+        }
+        drop(registry);
+
+        ExportRegistry::with_durable_storage(node_id, &root)
+            .await
+            .unwrap();
+        for path in &leftovers {
+            assert!(!fs::try_exists(path).await.unwrap());
+        }
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn retain_ack_keeps_winner_output() {
         let (root, registry) = registry_for_test("alo-retain-ack").await;
         let (key, data_id) = pending_completion(&registry).await;
         assert!(registry
-            .apply_io_completion_ack(&key, IoCompletionDisposition::Retain)
+            .apply_io_completion_ack(&key, None, IoCompletionDisposition::Retain)
             .await
             .unwrap());
         assert!(registry.pending_io_completion_records().is_empty());
@@ -4215,6 +4480,7 @@ mod incarnation_tests {
 
 #[cfg(all(test, feature = "exactly-once"))]
 mod tests {
+    use super::checkpoint_tests::{completed_test_output, registry_for_test};
     use super::test_server::spawn_test_data_server;
     use super::*;
     #[cfg(feature = "timestamp")]
@@ -4495,15 +4761,24 @@ mod tests {
         let responses = [
             IoResolveWireResponse::Execute {
                 input: None,
-                claim_id: 1,
+                claim_id: IoClaimId {
+                    owner_incarnation: 7,
+                    sequence: 1,
+                },
             },
             IoResolveWireResponse::Execute {
                 input: Some(IoResolveWireInput::Inline(vec![0, 1, 2, 255])),
-                claim_id: 2,
+                claim_id: IoClaimId {
+                    owner_incarnation: 7,
+                    sequence: 2,
+                },
             },
             IoResolveWireResponse::Execute {
                 input: Some(IoResolveWireInput::Remote(remote.clone())),
-                claim_id: 3,
+                claim_id: IoClaimId {
+                    owner_incarnation: 7,
+                    sequence: 3,
+                },
             },
             IoResolveWireResponse::Completed {
                 data: remote.clone(),
@@ -4534,7 +4809,10 @@ mod tests {
 
         let resolved = IoResolvedWireRequest {
             key: coordination_key(),
-            claim_id: Some(4),
+            claim_id: Some(IoClaimId {
+                owner_incarnation: 7,
+                sequence: 4,
+            }),
             outputs: Ok(vec![remote]),
         };
         let encoded = encode_io_resolved_request(&resolved).unwrap();
@@ -4574,7 +4852,10 @@ mod tests {
         assert_eq!(
             IoResolveWireResponse::Execute {
                 input: Some(IoResolveWireInput::Inline(expected)),
-                claim_id: 1,
+                claim_id: IoClaimId {
+                    owner_incarnation: registry.incarnation,
+                    sequence: 1
+                },
             },
             response
         );
@@ -4632,7 +4913,10 @@ mod tests {
         assert_eq!(
             IoResolveWireResponse::Execute {
                 input: Some(IoResolveWireInput::Remote(remote)),
-                claim_id: 1,
+                claim_id: IoClaimId {
+                    owner_incarnation: registry.incarnation,
+                    sequence: 1
+                },
             },
             response
         );
@@ -4820,148 +5104,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unlogged_worker_completion_fails_invocation_and_stays_journaled() {
-        configure_test_recovery_log();
-        let owner_node_id = 1;
-        let worker_node_id = 2;
-        let test_root = std::env::temp_dir().join(format!(
-            "dandelion-unlogged-completion-test-{}",
-            RunId::now_v7()
-        ));
-        let owner_registry = ExportRegistry::new(owner_node_id);
-        let worker_registry = ExportRegistry::with_durable_storage(worker_node_id, &test_root)
-            .await
-            .unwrap();
-        let (owner_url, owner_server) = spawn_test_data_server(owner_registry.clone()).await;
-        let (worker_url, worker_server) = spawn_test_data_server(worker_registry.clone()).await;
-        let node_map = BTreeMap::from([(owner_node_id, owner_url), (worker_node_id, worker_url)]);
-        let worker_client = HttpRemoteDataClient::new(node_map, worker_registry.clone());
-        let key = submitted_coordination_key().await;
-        let claim_id = match worker_client
-            .resolve_io(IoResolveRequest {
-                owner_node_id,
-                key: key.clone(),
-                set_index: 0,
-                original_data: None,
-            })
-            .await
-            .unwrap()
-        {
-            IoResolveOutcome::Execute { claim_id, .. } => claim_id,
-            _ => panic!("first worker should execute"),
-        };
-
-        // Make every append to the run's recovery log fail.
-        let log_path =
-            machine_interface::function_driver::system_driver::recovery_log::run_log_path(
-                key.id.run_id,
-            )
-            .unwrap();
-        let log_content = fs::read(&log_path).await.unwrap();
-        fs::remove_file(&log_path).await.unwrap();
-        fs::create_dir(&log_path).await.unwrap();
-
-        let output_bytes = b"result of the external request".to_vec();
-        let publish = worker_client
-            .publish_io_resolution(IoCoordinationCompletion {
-                owner_node_id,
-                key: key.clone(),
-                outcome: IoCompletionOutcome::Completed(vec![IoCompletedOutput {
-                    item: DataItem {
-                        ident: key.identifier.clone(),
-                        key: u32::try_from(key.item_key).unwrap(),
-                        data: Position {
-                            offset: 0,
-                            size: output_bytes.len(),
-                        },
-                    },
-                    context: Arc::new(
-                        ReadOnlyContext::from_boxed(output_bytes.into_boxed_slice()).unwrap(),
-                    ),
-                }]),
-                recorder: None,
-                claim_id: Some(claim_id),
-            })
-            .await;
-        assert!(publish.is_err(), "the worker should learn that its outcome was not logged");
-
-        assert!(matches!(
-            owner_registry
-                .begin_io_resolution_from_node(key.clone(), 0, 3, 1, None)
-                .unwrap(),
-            RegistryIoResolution::Failed(_)
-        ));
-
-        let records = worker_registry.pending_io_completion_records();
-        assert_eq!(1, records.len());
-        let record = records[0].clone();
-        assert!(owner_registry
-            .accept_io_completion_delivery(&record)
-            .await
-            .is_err());
-        assert_eq!(1, worker_registry.pending_io_completion_records().len());
-
-        let references = match owner_registry.inner.lock().unwrap().io_resolutions.get(&key.id) {
-            Some(IoResolutionState::Failed {
-                unpersisted_claim, ..
-            }) => {
-                assert_eq!(Some(claim_id), *unpersisted_claim);
-                record_references(&record)
-            }
-            _ => panic!("the invocation should have failed without a logged outcome"),
-        };
-        assert_eq!(
-            IoCommitDecision::Rejected,
-            owner_registry
-                .commit_delivered_io_resolution(key.clone(), Some(claim_id + 1), Ok(references))
-                .await
-                .unwrap()
-        );
-
-        // Owner restart.
-        fs::remove_dir(&log_path).await.unwrap();
-        fs::write(&log_path, log_content).await.unwrap();
-        let restarted_owner = ExportRegistry::new(owner_node_id);
-        assert_eq!(
-            IoCompletionDisposition::Retain,
-            restarted_owner
-                .accept_io_completion_delivery(&record)
-                .await
-                .unwrap()
-        );
-        assert!(matches!(
-            restarted_owner
-                .begin_io_resolution_from_node(key, 0, 3, 1, None)
-                .unwrap(),
-            RegistryIoResolution::Completed(data) if data.node_id == worker_node_id
-        ));
-
-        owner_server.abort();
-        worker_server.abort();
-        fs::remove_dir_all(test_root).await.unwrap();
-    }
-
-    fn record_references(record: &IoCompletionRecord) -> Vec<IoRemoteRef> {
-        let mut outputs = record.outputs.clone();
-        outputs.sort_by_key(|output| output.set_index);
-        outputs
-            .into_iter()
-            .map(|output| match &output.items[0].location {
-                IoCompletionData::Remote {
-                    node_id,
-                    data_id,
-                    size,
-                } => IoRemoteRef {
-                    node_id: *node_id,
-                    incarnation: 0,
-                    data_id: *data_id,
-                    size: *size,
-                },
-            })
-            .collect()
-    }
-
-    #[tokio::test]
     async fn disconnected_running_worker_releases_one_new_winner() {
         let registry = ExportRegistry::new(1);
         let key = coordination_key();
@@ -4979,7 +5121,7 @@ mod tests {
             _ => panic!("second worker should wait"),
         };
 
-        let session = registry.io_node_connected(2, 1);
+        let (session, _) = registry.io_node_connected(2, 1);
         assert!(registry.io_node_disconnected(2, session));
         registry.expire_io_node(2, session);
         old_waiter.changed().await.unwrap();
@@ -4997,6 +5139,138 @@ mod tests {
                 .unwrap(),
             RegistryIoResolution::Wait(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn owner_restart_replays_durable_worker_completion_before_election() {
+        configure_test_recovery_log();
+        let key = submitted_coordination_key().await;
+        let old_owner = ExportRegistry::new(1);
+        let (root, worker) = registry_for_test("owner-restart-journal").await;
+        let old_claim = match old_owner
+            .begin_io_resolution_from_node(key.clone(), 0, worker.node_id, worker.incarnation, None)
+            .unwrap()
+        {
+            RegistryIoResolution::Execute(_, claim) => claim,
+            _ => panic!("first worker should get a claim"),
+        };
+        let exports = worker
+            .insert_durable_outputs_async(
+                key.id.run_id,
+                vec![completed_test_output(10), completed_test_output(20)],
+                None,
+            )
+            .await
+            .unwrap();
+        let completion = completion_record(&key, &exports.references, Some(old_claim));
+        worker
+            .append_io_completion_record(&completion, None)
+            .await
+            .unwrap();
+        worker.finish_durable_export_batch(exports.batch_id);
+
+        let owner = ExportRegistry::new(old_owner.node_id);
+        owner.prepare_io_recovery([worker.node_id], [key.id.run_id]);
+        assert!(matches!(
+            owner.begin_io_resolution(key.clone(), 0, None).unwrap(),
+            RegistryIoResolution::WaitForReplay(_)
+        ));
+        let (session, _) = owner.io_node_connected(worker.node_id, worker.incarnation);
+        let journal = worker.pending_io_completion_records();
+        assert_eq!(journal.len(), 1);
+        assert_eq!(
+            owner
+                .accept_io_completion_delivery(&journal[0])
+                .await
+                .unwrap(),
+            IoCompletionDisposition::Retain
+        );
+        owner.complete_io_replay(worker.node_id, session);
+        assert!(matches!(
+            owner.begin_io_resolution(key, 0, None).unwrap(),
+            RegistryIoResolution::Completed(_)
+        ));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restarted_worker_keeps_old_claim_until_journal_replay() {
+        let owner = ExportRegistry::new(1);
+        let key = coordination_key();
+        owner.io_node_connected(2, 1);
+        assert!(matches!(
+            owner
+                .begin_io_resolution_from_node(key.clone(), 0, 2, 1, None)
+                .unwrap(),
+            RegistryIoResolution::Execute(_, _)
+        ));
+        let (restarted, _) = owner.io_node_connected(2, 2);
+        assert!(matches!(
+            owner.begin_io_resolution(key.clone(), 0, None).unwrap(),
+            RegistryIoResolution::Wait(_)
+        ));
+        owner.complete_io_replay(2, restarted);
+        assert!(matches!(
+            owner.begin_io_resolution(key, 0, None).unwrap(),
+            RegistryIoResolution::Execute(_, _)
+        ));
+    }
+
+    #[test]
+    fn superseded_incarnation_deadline_survives_queue_reconnects() {
+        let owner = ExportRegistry::new(1);
+        let old_key = coordination_key();
+        let mut current_key = old_key.clone();
+        current_key.id.request_item_index += 1;
+
+        owner.io_node_connected(2, 1);
+        owner
+            .begin_io_resolution_from_node(old_key.clone(), 0, 2, 1, None)
+            .unwrap();
+        let (first_session, superseded) = owner.io_node_connected(2, 2);
+        assert!(owner.io_node_disconnected(2, first_session));
+        let (_, superseded_on_reconnect) = owner.io_node_connected(2, 2);
+        assert_eq!(superseded_on_reconnect, None);
+        owner
+            .begin_io_resolution_from_node(current_key.clone(), 0, 2, 2, None)
+            .unwrap();
+
+        owner.expire_previous_io_claims(2, superseded.unwrap());
+        assert!(matches!(
+            owner.begin_io_resolution(old_key, 0, None).unwrap(),
+            RegistryIoResolution::Execute(_, _)
+        ));
+        assert!(matches!(
+            owner.begin_io_resolution(current_key, 0, None).unwrap(),
+            RegistryIoResolution::Wait(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn replay_timeout_grants_replacement_without_reusing_old_claim() {
+        let key = coordination_key();
+        let old_owner = ExportRegistry::new(1);
+        let old_claim = match old_owner.begin_io_resolution(key.clone(), 0, None).unwrap() {
+            RegistryIoResolution::Execute(_, claim) => claim,
+            _ => panic!("old owner should grant the first claim"),
+        };
+        let owner = ExportRegistry::new(1);
+        owner.prepare_io_recovery([2], [key.id.run_id]);
+        owner.finish_io_recovery_on_timeout(Duration::ZERO).await;
+        let replacement = match owner.begin_io_resolution(key.clone(), 0, None).unwrap() {
+            RegistryIoResolution::Execute(_, claim) => claim,
+            _ => panic!("owner should grant a replacement after timeout"),
+        };
+        assert_eq!(old_claim.sequence, replacement.sequence);
+        assert_ne!(old_claim.owner_incarnation, replacement.owner_incarnation);
+        assert_eq!(
+            owner
+                .begin_io_commit(&key, Some(old_claim), &Ok(Vec::new()))
+                .await
+                .unwrap(),
+            IoCommitDecision::Rejected
+        );
     }
 
     #[tokio::test]
@@ -5209,9 +5483,26 @@ mod tests {
         cleanup_durable_export_files(&directory, &data_ids)
             .await
             .unwrap();
-        assert!(registry
-            .publish_io_resolution_inner(key, None, Ok(Vec::new()))
-            .is_err());
+        assert_eq!(
+            registry
+                .publish_io_resolution_inner(key.clone(), None, Ok(Vec::new()))
+                .unwrap(),
+            IoCommitDecision::Rejected
+        );
+        let (url, server) = spawn_test_data_server(registry.clone()).await;
+        let late_completion = IoResolvedWireRequest {
+            key: key.clone(),
+            claim_id: None,
+            outputs: Err("late error".to_string()),
+        };
+        let response = reqwest::Client::new()
+            .post(format!("{}/io/resolved", url))
+            .body(encode_io_resolved_request(&late_completion).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        server.abort();
         assert!(data_ids
             .iter()
             .all(|data_id| registry.fetch_context(*data_id).is_err()));

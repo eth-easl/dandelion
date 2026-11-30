@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 
 #[cfg(feature = "at-least-once")]
 use crate::{
-    composition::RemoteData,
+    composition::{IoClaimId, RemoteData},
     function_driver::{functions::SystemFunction, system_driver::IoPath},
 };
 
@@ -61,7 +61,7 @@ pub struct IoCompletionRecord {
     pub id: IoRequestId,
     pub function: SystemFunction,
     pub outputs: Vec<IoCompletionOutputSet>,
-    pub claim_id: Option<u64>,
+    pub claim_id: Option<IoClaimId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -706,6 +706,15 @@ fn parse_io_record_line(line: &str, event: &str) -> DandelionResult<Option<IoCom
     if fields.get("event").copied() != Some(event) {
         return Ok(None);
     }
+    let function = match fields.get("function").copied() {
+        Some("HTTP") => SystemFunction::HTTP,
+        Some("MEMCACHED") => SystemFunction::MEMCACHED,
+        Some(function) => return Err(internal_error(format!("Unknown I/O function {function}"))),
+        None => return Err(internal_error("Missing function field in IO completion record")),
+    };
+    let outputs = decode_io_completion_payload(fields.get("payload_b64").copied().ok_or(
+        internal_error("Missing payload_b64 field in IO completion record"),
+    )?)?;
     let run_id = fields
         .get("run_id")
         .copied()
@@ -724,12 +733,14 @@ fn parse_io_record_line(line: &str, event: &str) -> DandelionResult<Option<IoCom
         ))?
         .parse::<IoPath>()
         .map_err(|_| internal_error("Invalid io_path in IO completion record"))?;
-    let function = SystemFunction::from(fields.get("function").copied().ok_or(internal_error(
-        "Missing function field in IO completion record",
-    ))?);
-    let outputs = decode_io_completion_payload(fields.get("payload_b64").copied().ok_or(
-        internal_error("Missing payload_b64 field in IO completion record"),
-    )?)?;
+    let owner_incarnation = fields
+        .get("owner_incarnation")
+        .map(|raw| {
+            raw.parse::<u64>()
+                .map_err(|_| internal_error("Invalid owner_incarnation in IO completion record"))
+        })
+        .transpose()?
+        .unwrap_or_default();
     let claim_id = fields
         .get("claim_id")
         .map(|raw| {
@@ -737,13 +748,17 @@ fn parse_io_record_line(line: &str, event: &str) -> DandelionResult<Option<IoCom
                 .map_err(|_| internal_error("Invalid claim_id in IO completion record"))
         })
         .transpose()?;
+    let claim_id = claim_id.map(|sequence| IoClaimId {
+        owner_incarnation,
+        sequence,
+    });
     let request_item_index = fields
         .get("request_item_index")
         .ok_or(internal_error("Missing request_item_index"))?
         .parse()
         .map_err(|_| internal_error("Invalid request_item_index"))?;
     Ok(Some(IoCompletionRecord {
-        id: crate::composition::IoRequestId {
+        id: IoRequestId {
             request_item_index,
             run_id,
             io_path,
@@ -1502,7 +1517,12 @@ fn io_completion_line(record: &IoCompletionRecord, payload_b64: &str) -> String 
 fn io_record_line(event: &str, record: &IoCompletionRecord, payload_b64: &str) -> String {
     let claim_field = record
         .claim_id
-        .map(|claim_id| format!(" claim_id={}", claim_id))
+        .map(|claim_id| {
+            format!(
+                " claim_id={} owner_incarnation={}",
+                claim_id.sequence, claim_id.owner_incarnation
+            )
+        })
         .unwrap_or_default();
     format!(
         "event={} run_id={} io_path={} request_item_index={} function={}{} payload_b64={}\n",

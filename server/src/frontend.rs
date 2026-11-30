@@ -632,14 +632,9 @@ fn spawn_async_invocation_attempt(
 
         // Stop accepting new checkpoint winners before taking the cleanup snapshot.
         recovery_log::deactivate_async_run_logging(run_id).await;
-        // Durable checkpoint exports can be released once terminal invocation state is durable.
-        if let Err(err) = release_invocation_io_exports(run_id).await {
-            warn!(
-                "Failed to release durable IO exports for terminal invocation {}: {}",
-                run_id, err
-            );
-        }
         recovery_log::clear_recovered_io(run_id);
+        // Durable checkpoint exports can be released once terminal invocation state is durable.
+        release_invocation_io_exports_until_done(run_id).await;
     });
 }
 
@@ -783,9 +778,22 @@ async fn release_invocation_io_exports(run_id: RunId) -> DandelionResult<()> {
     recovery_log::mark_recovery_exports_released(run_id).await
 }
 
-/// Best-effort startup sweep for an owner that crashed after persisting a terminal invocation but
-/// before releasing the worker-owned IO exports. Failed cleanups remain unmarked and are retried on
-/// the next owner restart.
+#[cfg(feature = "at-least-once")]
+async fn release_invocation_io_exports_until_done(run_id: RunId) {
+    let mut attempt = 0;
+    while let Err(err) = release_invocation_io_exports(run_id).await {
+        let delay = retry_backoff(attempt);
+        warn!(
+            "Failed to release durable IO exports for terminal invocation {}, retrying in {:?}: {}",
+            run_id, delay, err
+        );
+        tokio::time::sleep(delay).await;
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+/// Startup sweep for an owner that crashed after persisting a terminal invocation but before
+/// releasing the worker-owned IO exports.
 #[cfg(feature = "at-least-once")]
 pub async fn release_terminal_invocation_exports() -> DandelionResult<()> {
     use machine_interface::function_driver::system_driver::recovery_log;
@@ -810,9 +818,10 @@ pub async fn release_terminal_invocation_exports() -> DandelionResult<()> {
 
         if let Err(err) = release_invocation_io_exports(run_id).await {
             warn!(
-                "Could not release durable IO exports for terminal invocation {}: {}",
+                "Could not release durable IO exports for terminal invocation {}, retrying: {}",
                 run_id, err
             );
+            tokio::spawn(release_invocation_io_exports_until_done(run_id));
         }
     }
 
@@ -822,8 +831,9 @@ pub async fn release_terminal_invocation_exports() -> DandelionResult<()> {
 #[cfg(feature = "at-least-once")]
 pub async fn resume_recoverable_invocations(
     dispatcher: &'static Dispatcher,
+    recoverable_runs: Vec<crate::async_invocation::RecoverableInvocation>,
 ) -> DandelionResult<()> {
-    for recoverable in crate::async_invocation::list_recoverable_invocations().await? {
+    for recoverable in recoverable_runs {
         let run_id = recoverable.run_id;
         // The owner crash interrupted the run, so it counts as a restart.
         let attempt = recoverable.restarts.saturating_add(1);
@@ -852,11 +862,8 @@ pub async fn resume_recoverable_invocations(
                     "Failed to mark async invocation {} as failed: {}",
                     run_id, persist_err
                 );
-            } else if let Err(err) = release_invocation_io_exports(run_id).await {
-                warn!(
-                    "Failed to release durable IO exports for terminal invocation {}: {}",
-                    run_id, err
-                );
+            } else {
+                tokio::spawn(release_invocation_io_exports_until_done(run_id));
             }
         }
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::composition::IoClaimId;
 use crate::memory_domain::read_only::ReadOnlyContext;
 
 fn path() -> IoPath {
@@ -125,10 +126,17 @@ async fn whole_call_restore_uses_the_owner_accepted_winner_only() {
     )
     .await
     .unwrap();
+    let winner_claim = IoClaimId {
+        owner_incarnation: 1,
+        sequence: 1,
+    };
     let mut winner = record(run_id, 0);
-    winner.claim_id = Some(1);
+    winner.claim_id = Some(winner_claim);
     let mut loser = winner.clone();
-    loser.claim_id = Some(2);
+    loser.claim_id = Some(IoClaimId {
+        sequence: 2,
+        ..winner_claim
+    });
     loser.outputs[1].items[0].location = IoCompletionData::Remote {
         node_id: 9,
         data_id: 999,
@@ -154,7 +162,7 @@ async fn whole_call_restore_uses_the_owner_accepted_winner_only() {
         .await
         .unwrap();
     assert_eq!(accepted.len(), 1);
-    assert_eq!(accepted[0].claim_id, Some(1));
+    assert_eq!(accepted[0].claim_id, Some(winner_claim));
     install_recovered_io_calls(run_id, &accepted).await.unwrap();
     let outputs = recovered_io_call(run_id, &path()).unwrap();
     let (_, data) = outputs[1].as_ref().unwrap().into_iter().next().unwrap();
@@ -202,7 +210,10 @@ fn identical_redelivery_counts_once_but_conflicting_results_prevent_restoration(
     let run_id = RunId::now_v7();
     let first = record(run_id, 0);
     let mut duplicate = first.clone();
-    duplicate.claim_id = Some(99);
+    duplicate.claim_id = Some(IoClaimId {
+        owner_incarnation: 1,
+        sequence: 99,
+    });
     assert_eq!(
         rebuild_calls(run_id, &sizes(1), &[first.clone(), duplicate.clone()])
             .unwrap()

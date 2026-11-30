@@ -385,6 +385,14 @@ pub struct IoRequestId {
     pub request_item_index: usize,
 }
 
+/// An owner's process incarnation and its sequence number for a grant.
+#[cfg(feature = "at-least-once")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IoClaimId {
+    pub owner_incarnation: u64,
+    pub sequence: u64,
+}
+
 /// An IO request's identity and descriptive execution metadata.
 #[cfg(feature = "at-least-once")]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -411,7 +419,7 @@ pub struct IoResolveRequest {
 pub enum IoResolveOutcome {
     Execute {
         input: Option<IoResolveInput>,
-        claim_id: u64,
+        claim_id: IoClaimId,
     },
     Completed {
         data: RemoteData,
@@ -453,7 +461,7 @@ pub struct IoCoordinationCompletion {
     pub key: IoRequest,
     pub outcome: IoCompletionOutcome,
     pub recorder: Option<dandelion_commons::records::Recorder>,
-    pub claim_id: Option<u64>,
+    pub claim_id: Option<IoClaimId>,
 }
 
 static REMOTE_DATA_CLIENT: OnceLock<Arc<dyn RemoteDataClient>> = OnceLock::new();

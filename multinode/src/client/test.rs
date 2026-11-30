@@ -83,6 +83,119 @@ async fn mock_dispatcher(work_queue: WorkQueue, engine_type: machine_config::Eng
     );
 }
 
+#[cfg(feature = "exactly-once")]
+#[tokio::test]
+async fn result_journaled_during_replay_is_sent_before_the_marker() {
+    use super::{io_completion_delivery_loop, parse_io_completion_line};
+    use machine_interface::{
+        composition::IoRequestId,
+        function_driver::{
+            functions::SystemFunction,
+            system_driver::recovery_log::{
+                IoCompletionData, IoCompletionItem, IoCompletionOutputSet, IoCompletionRecord,
+            },
+        },
+    };
+
+    let record = |index: usize| IoCompletionRecord {
+        id: IoRequestId {
+            run_id: RunId::now_v7(),
+            io_path: vec![1].into(),
+            request_item_index: index,
+        },
+        function: SystemFunction::HTTP,
+        claim_id: None,
+        outputs: vec![IoCompletionOutputSet {
+            set_index: 0,
+            set_name: "headers".to_string(),
+            items: vec![IoCompletionItem {
+                identifier: "item".to_string(),
+                key: 0,
+                location: IoCompletionData::Remote {
+                    node_id: 2,
+                    data_id: index as u64,
+                    size: 1,
+                },
+            }],
+        }],
+    };
+    let root = std::env::temp_dir().join(format!("dandelion-replay-cutoff-{}", RunId::now_v7()));
+    let registry = ExportRegistry::with_durable_storage(2, &root).await.unwrap();
+    assert!(registry
+        .append_io_completion_record(&record(0), None)
+        .await
+        .unwrap());
+
+    let (sender, mut receiver) = mpsc::channel(1);
+    sender
+        .send(remote_message::RemoteMessage::IoReplayComplete(false))
+        .await
+        .unwrap();
+    let replay = tokio::spawn(io_completion_delivery_loop(registry.clone(), sender));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    assert!(registry
+        .append_io_completion_record(&record(1), None)
+        .await
+        .unwrap());
+
+    let mut delivered = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        receiver.recv().await.unwrap();
+        loop {
+            match receiver.recv().await.unwrap() {
+                remote_message::RemoteMessage::IoCompletion(delivery) => delivered.push(
+                    parse_io_completion_line(&delivery.journal_line)
+                        .unwrap()
+                        .unwrap()
+                        .id
+                        .request_item_index,
+                ),
+                remote_message::RemoteMessage::IoReplayComplete(true) => break,
+                _ => panic!("unexpected message during replay"),
+            }
+        }
+    })
+    .await
+    .expect("the marker should follow the journaled results");
+    assert_eq!(delivered, vec![0, 1]);
+    replay.abort();
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[cfg(feature = "exactly-once")]
+#[tokio::test]
+async fn owner_skips_malformed_completion_and_keeps_the_connection() {
+    let registry = ExportRegistry::new(1);
+    let (session, _) = registry.io_node_connected(2, 1);
+    let (to_owner, messages) = mpsc::channel(4);
+    let (to_worker, mut replies) = mpsc::channel(4);
+    let (deletions, _) = mpsc::unbounded_channel();
+    let owner = tokio::spawn(remote_queue_server_logic(
+        messages, to_owner.clone(), to_worker, WorkQueue::init(), registry, deletions, 2, 0, session,
+    ));
+    let run_id = RunId::now_v7();
+    let line = format!(
+        "event=io_function_completed run_id={run_id} io_path=/3 request_item_index=1 function=HTTP claim_id=1 owner_incarnation=7 payload_b64=!"
+    );
+    to_owner
+        .send(QueueOption::Message(
+            remote_message::RemoteMessage::IoCompletion(crate::proto::IoCompletionDelivery {
+                journal_line: line,
+            }),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), replies.recv())
+            .await
+            .is_err()
+    );
+    assert!(!owner.is_finished());
+    owner.abort();
+}
+
 #[test_log::test]
 fn test_remote_queue_server() {
     let work_queue = WorkQueue::init();
@@ -104,6 +217,8 @@ fn test_remote_queue_server() {
         remote_data_deletion_sender,
         0,
         2,
+        #[cfg(feature = "exactly-once")]
+        0,
     ));
 
     // add functions to the work queue and wait for their resolution

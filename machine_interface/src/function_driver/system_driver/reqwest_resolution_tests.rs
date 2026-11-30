@@ -163,7 +163,10 @@ impl RemoteDataClient for GatedRemoteClient {
         Box::pin(async {
             Ok(IoResolveOutcome::Execute {
                 input: None,
-                claim_id: 1,
+                claim_id: crate::composition::IoClaimId {
+                    owner_incarnation: 1,
+                    sequence: 1,
+                },
             })
         })
     }
