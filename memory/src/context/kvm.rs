@@ -132,24 +132,24 @@ impl Memory {
         for base_address in base_base..base_base + NUM_PAGE_QUEUES {
             let base_index = base_address % NUM_PAGE_QUEUES;
 
-            // load where the current root is pointing
-            let mut next_free = atomic_slice[base_index].load(Ordering::SeqCst);
-            // make sure we are not trying to take the current root
-            while next_free != 0 {
-                // load where the next free page is after the current root page
-                let potential_root =
-                    atomic_slice[next_free as usize / size_of::<u64>()].load(Ordering::SeqCst);
-                next_free = match atomic_slice[base_index].compare_exchange(
-                    next_free,
-                    potential_root,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    Ok(root) => {
-                        return Ok(Page::new(root, self.clone()));
-                    }
-                    Err(root) => root,
-                };
+            // Lock the queue by setting the value to -1
+            let root = loop {
+                let next_free = atomic_slice[base_index].swap(u64::MAX, Ordering::SeqCst);
+                if next_free != u64::MAX {
+                    break next_free;
+                }
+                std::hint::spin_loop();
+            };
+
+            // have set the value to -1 and aquired a non lock value
+            if root != 0 {
+                let new_root =
+                    atomic_slice[root as usize / size_of::<u64>()].load(Ordering::SeqCst);
+                atomic_slice[base_index].store(new_root, Ordering::Release);
+                return Ok(Page::new(root, self.clone()));
+            } else {
+                // Found an empty list store back the empty signal and go to next one
+                atomic_slice[base_index].store(0, Ordering::Release);
             }
         }
         trace!("Dandelion error: Reached Capacity");
@@ -167,26 +167,18 @@ impl Memory {
         };
         let atomic_slice = AtomicU64::from_mut_slice(u64_reference);
         let base_index = (physical as usize / PAGE_SIZE) % NUM_PAGE_QUEUES;
-
-        // load where the current root is pointing
-        let mut next_free = atomic_slice[base_index].load(Ordering::SeqCst);
+        // Lock the current queue
+        let root = loop {
+            let next_free = atomic_slice[base_index].swap(u64::MAX, Ordering::SeqCst);
+            if next_free != u64::MAX {
+                break next_free;
+            }
+            std::hint::spin_loop();
+        };
+        // have locked, store the old root into the physical to add, then set the pyhsical as new root.
         let physical_index = physical as usize / size_of::<u64>();
-        loop {
-            // write to the current physical where the next page is
-            atomic_slice[physical_index].store(next_free, Ordering::SeqCst);
-
-            next_free = match atomic_slice[base_index].compare_exchange(
-                next_free,
-                physical,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => {
-                    return;
-                }
-                Err(root) => root,
-            };
-        }
+        atomic_slice[physical_index].store(root, Ordering::Release);
+        atomic_slice[base_index].store(physical, Ordering::Release);
     }
 }
 

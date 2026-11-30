@@ -23,13 +23,18 @@ macro_rules! FETCH_PAGE {
    add r10, r14
    and r10, {QUEUE_MASK}
    // out 36, eax 
-   mov rax, [r10] # load the root of the free list
-1: test rax, rax
-   // out 37, eax
-   jz 2b # abort handling if head of free list is 0
-   mov rbx, [rax] # load the next entry in the node
-   lock cmpxchg [r10], rbx
-   jnz 1b # if 0, compare and exchange did not succeed, otherwise rax now contains the new page to be used
+   mov rax, -1
+1: xchg [r10], rax # load the root of the free list
+   cmp rax, -1 # if rax is -1 continue spinning
+   jz 1b
+   # rax is not -1, check if it is NULL pointer
+   test rax, rax
+   jnz 1f # if not zero, found a new page
+   mov [r10], rax # rax was zero, store it back and go to next queue
+   jmp 2b
+1: mov rbx, [rax] # rax was not zero, load the next entry in the node
+   # out 37, eax
+   mov [r10], rbx # store the new root
 "#};
 }
 
