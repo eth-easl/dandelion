@@ -6,7 +6,9 @@ use crate::{
 };
 use core::marker::Send;
 use dandelion_commons::{
-    err_dandelion, trace::Timestamp, DandelionError, DandelionResult, FunctionRegistryError,
+    err_dandelion,
+    trace::{Recorder, Timestamp},
+    DandelionError, DandelionResult, FunctionRegistryError,
 };
 use memory::{
     context::{self, Context},
@@ -16,21 +18,20 @@ use std::{sync::Arc, thread::spawn};
 
 extern crate alloc;
 
-pub trait EngineLoop {
-    fn init(core_id: u8) -> DandelionResult<Box<Self>>;
+pub trait EngineLoop: Sized {
+    fn init(core_id: u8) -> DandelionResult<Self>;
     fn run(
         &mut self,
         config: FunctionConfig,
         context: Context,
         input_sets: &[(String, Option<DataSet>)],
         output_sets: &[String],
+        recorder: &mut Recorder,
     ) -> DandelionResult<(i32, Vec<Arc<Vec<DataItem>>>)>;
     fn get_engine_type(&self) -> EngineType;
 }
 
 // Either use a local atomic bool as a waker or a channel if we want blocking
-
-// TODO: make sencond blocking waker
 // functions for the waker
 #[cfg(not(feature = "blocking_queue"))]
 mod waker {
@@ -140,13 +141,12 @@ mod waker {
     }
 }
 
-fn run_thread<E: EngineLoop>(core_id: u8, mut queue: impl EngineWorkQueue) {
+fn run_thread<E: EngineLoop>(core_id: u8, mut queue: impl EngineWorkQueue, mut engine_state: E) {
     // set core affinity
     if !core_affinity::set_for_current(core_affinity::CoreId { id: core_id.into() }) {
         log::error!("core received core id that could not be set");
         return;
     }
-    let mut engine_state = E::init(core_id).expect("Failed to initialize thread state");
     'engine: loop {
         // TODO catch unwind so we can always return an error or shut down gracefully
         let (args, debt) = waker::manual_pull(&mut queue);
@@ -257,14 +257,25 @@ fn run_thread<E: EngineLoop>(core_id: u8, mut queue: impl EngineWorkQueue) {
                     function_context,
                     &metadata.input_sets,
                     &metadata.output_sets,
+                    &mut recorder,
                 );
-
-                if let Ok((exit_code, items)) = &result {
-                    log::debug!("content: {}, state: {:?}", *exit_code, items);
-                }
 
                 recorder.set_timestamp_now(Timestamp::EngineEnd);
                 drop(recorder);
+                drop(function);
+                drop(alternative);
+                drop(input_sets);
+
+                // TODO return error from engine.
+                if let Ok((exit_code, items)) = &result {
+                    log::debug!("content: {}, state: {:?}", *exit_code, items);
+                    if *exit_code != 0 {
+                        debt.fulfill(err_dandelion!(DandelionError::UserError(
+                            dandelion_commons::UserError::FunctionError(*exit_code),
+                        )));
+                        continue 'engine;
+                    }
+                }
 
                 let results = result.map(|(_, items)| WorkDone::DataItems(items));
                 debt.fulfill(results);
@@ -284,6 +295,11 @@ fn run_thread<E: EngineLoop>(core_id: u8, mut queue: impl EngineWorkQueue) {
     }
 }
 
-pub fn start_thread<E: EngineLoop>(cpu_slot: u8, queue: impl EngineWorkQueue + Send + 'static) {
-    spawn(move || run_thread::<E>(cpu_slot, queue));
+pub fn start_thread<E: EngineLoop + Send + 'static>(
+    cpu_slot: u8,
+    queue: impl EngineWorkQueue + Send + 'static,
+) -> DandelionResult<()> {
+    let engine_state = E::init(cpu_slot)?;
+    spawn(move || run_thread::<E>(cpu_slot, queue, engine_state));
+    Ok(())
 }

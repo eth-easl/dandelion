@@ -19,6 +19,8 @@ trace-timestamps = ["dandelion_commons/trace-timestamps"]
 trace-data = ["dandelion_commons/trace-data"]
 vendored-ssl = ["dep:openssl"]
 test_export = []
+# Feature to turn off PCID optimizations on x86 for machines that do not support it.
+no_pcid = []
 
 [build-dependencies]
 cmake = "0.1"
