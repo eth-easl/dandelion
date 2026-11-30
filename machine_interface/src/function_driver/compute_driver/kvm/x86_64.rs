@@ -1,13 +1,11 @@
-use crate::{
-    function_driver::compute_driver::kvm::{
-         GLOBAL_SYSTEM_MEMORY_SIZE, PER_VM_SYSTEM_MEMORY, SYSTEM_MEMORY_SIZE, SYSTEM_VIRTUAL_BASE,
-    }
+use crate::function_driver::compute_driver::kvm::{
+    GLOBAL_SYSTEM_MEMORY_SIZE, PER_VM_SYSTEM_MEMORY, SYSTEM_MEMORY_SIZE, SYSTEM_VIRTUAL_BASE,
 };
-use memory::context::{kvm::{KvmContext, Page, PageType}};
 use dandelion_commons::DandelionResult;
 use kvm_bindings::{kvm_fpu, kvm_msr_entry, kvm_regs, kvm_segment, kvm_sregs, kvm_xcrs, Msrs};
 use kvm_ioctls::{VcpuFd, VmFd};
-use log::{ trace};
+use log::trace;
+use memory::context::kvm::{KvmContext, Page, PageType};
 use std::{num::NonZeroUsize, os::raw::c_void, slice};
 
 // CR0 bits
@@ -212,12 +210,12 @@ impl ResetState {
         // let code_start = (entry_point as usize).next_multiple_of(PAGE_SIZE) - PAGE_SIZE;
         // debug!("Entry point: {}, code start {}", entry_point, code_start);
         // set_debug_asm(kvm_context, code_start);
-        
+
         let mut sregs = self.sregs;
         let xregs = self.xregs;
         set_interrupt_table(&mut sregs);
         let pages = set_page_table(&mut sregs, kvm_context, stack_pointer)?;
-        
+
         vcpu.set_sregs(&sregs).unwrap();
         vcpu.set_xcrs(&xregs).unwrap();
         vcpu.set_regs(&kvm_regs {
@@ -276,7 +274,12 @@ impl<'memory> PageMapeIterator<'memory> {
         let p4_base = p4_physical / size_of::<u64>();
         // read entry at index 0, since we expect only one p4 entry
         let p3_base = (memory[p4_base] & !PAGE_MASK) as usize / size_of::<u64>();
-        trace!("going through page table starting with p4_physical: {}, p4_base: {}, p3_base: {}", p4_physical, p4_base, p3_base);
+        trace!(
+            "going through page table starting with p4_physical: {}, p4_base: {}, p3_base: {}",
+            p4_physical,
+            p4_base,
+            p3_base
+        );
         PageMapeIterator {
             p3_base,
             p3_index: 0,
@@ -301,7 +304,7 @@ impl<'memory> Iterator for PageMapeIterator<'memory> {
                         let p1_base = (p2_entry & !PAGE_MASK) as usize / size_of::<u64>();
                         while self.p1_index < TABLE_SIZE {
                             let p1_entry = self.memory[p1_base + self.p1_index];
-                            if p1_entry & PDE64_PRESENT != 0 { 
+                            if p1_entry & PDE64_PRESENT != 0 {
                                 let virtual_address = self.p3_index * HUGE_PAGE
                                     + self.p2_index * LARGE_PAGE
                                     + self.p1_index * PAGE_SIZE;
@@ -474,9 +477,9 @@ fn write_global_page_table_entries(memory: &mut [u8]) {
     // install mappings for all pages bellow this page table
     for (page_index, entry) in page_table.iter_mut().enumerate() {
         let address = page_index * PAGE_SIZE;
-        if address < table_start 
         // Interrupt stack page mappings can be global, as we map different memory into each VM, so they will not collide
-            || (SYSTEM_MEMORY_SIZE..SYSTEM_MEMORY_SIZE + PER_VM_SYSTEM_MEMORY).contains(& address)
+        if address < table_start
+            || (SYSTEM_MEMORY_SIZE..SYSTEM_MEMORY_SIZE + PER_VM_SYSTEM_MEMORY).contains(&address)
         {
             *entry =
                 PDE64_RW | PDE64_GLOBAL | PDE64_PRESENT | (SYSTEM_VIRTUAL_BASE + address) as u64;
@@ -557,7 +560,6 @@ fn set_interrupt_table(sregs: &mut kvm_sregs) {
     };
 }
 
-
 #[cfg(feature = "backend_debug")]
 pub fn set_debug_asm(kvm_context: &mut Box<KvmContext>, code_start: usize) {
     let code_size = (default_handler as *const ()).addr() - (asm_start as *const ()).addr();
@@ -573,7 +575,7 @@ fn set_page_table(
     sregs: &mut kvm_sregs,
     kvm_context: &mut Box<KvmContext>,
     stack_start: usize,
-) -> DandelionResult<(u64,Vec<Page>)> {
+) -> DandelionResult<(u64, Vec<Page>)> {
     // allocate top level table containing 512 entries for 512 GB ranges, total of 256 TB
     // naming:
     // - p4 is the top level page table overseeing 256TB, each entry being a p3 table which each oversees 512GB
@@ -604,8 +606,8 @@ fn set_page_table(
 
     // always only need 1 p4 table, since it is top level
     // get physical page
-    let mut p4_physical = kvm_context.get_page((TABLE_SIZE -1 )* PAGE_SIZE)?;
-    let mut p3_physical = kvm_context.get_page( (TABLE_SIZE - 2) * PAGE_SIZE)?;
+    let mut p4_physical = kvm_context.get_page((TABLE_SIZE - 1) * PAGE_SIZE)?;
+    let mut p3_physical = kvm_context.get_page((TABLE_SIZE - 2) * PAGE_SIZE)?;
     // set up the p4 table, which only has 1 entry at the start, the single p3 table
     trace!("P4 address: {}, P3 address: {}", *p4_physical, *p3_physical);
 
@@ -662,11 +664,11 @@ fn set_page_table(
         let p3_index = (virtual_address >> HUGE_PAGE_SHIFT) & (TABLE_SIZE - 1);
         let p2_index = (virtual_address >> LARGE_PAGE_SHIFT) & (TABLE_SIZE - 1);
         let p1_index = (virtual_address >> PAGE_SHIFT) & (TABLE_SIZE - 1);
- 
+
         let p2_address = p3_physical.get_slice()[p3_index] & !PAGE_MASK;
         let p2_base = p2_address as usize / size_of::<u64>();
         // read p2 entry
-        let p2_entry = kvm_context.backing_memory.get_mut_u64()[p2_base + p2_index]; 
+        let p2_entry = kvm_context.backing_memory.get_mut_u64()[p2_base + p2_index];
 
         // check if p2 entry points to valid p1 table, if not insert table
         if p2_entry & PDE64_PRESENT == 0 {
@@ -676,7 +678,7 @@ fn set_page_table(
             new_p1.get_slice().fill(0);
             new_p1.get_slice()[p1_index] = flags | **physical_address;
             page_table_pages.push(new_p1);
-        } else { 
+        } else {
             let p1_base = (p2_entry & !PAGE_MASK) as usize / size_of::<u64>();
             debug_assert_eq!(
                 0,
@@ -699,7 +701,8 @@ fn set_page_table(
         let global_p3_entry = p3_table[TABLE_SIZE - 1];
         debug_assert_eq!(PDE64_ALL_ALLOWED, global_p3_entry & PAGE_MASK);
 
-        let global_table_base_address = (SYSTEM_VIRTUAL_BASE + HANDLER_CODE + handler_code_size()).next_multiple_of(PAGE_SIZE);
+        let global_table_base_address =
+            (SYSTEM_VIRTUAL_BASE + HANDLER_CODE + handler_code_size()).next_multiple_of(PAGE_SIZE);
         debug_assert_eq!(
             global_table_base_address,
             (global_p3_entry & !PAGE_MASK) as usize
@@ -709,19 +712,18 @@ fn set_page_table(
     let cr3 = *p4_physical | USER_PCID;
     trace!("CR3: {}, (0x{:x})", cr3, cr3);
     sregs.cr3 = cr3;
-    
+
     let p4_address = *p4_physical;
     page_table_pages.push(p4_physical);
     page_table_pages.push(p3_physical);
-    
+
     Ok((p4_address, page_table_pages))
 }
 
 fn setup_long_mode(sregs: &mut kvm_sregs, xregs: &mut kvm_xcrs) {
-    sregs.cr4 =
-        CR4_PAE | CR4_PGE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_FSGSBASE | CR4_OSXSAVE;
+    sregs.cr4 = CR4_PAE | CR4_PGE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_FSGSBASE | CR4_OSXSAVE;
     if cfg!(not(feature = "no_pcid")) {
-        sregs.cr4 |= CR4_PCIDE; 
+        sregs.cr4 |= CR4_PCIDE;
     }
     sregs.cr0 = CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_WP | CR0_AM | CR0_PG;
     sregs.efer = EFER_LME | EFER_LMA;
