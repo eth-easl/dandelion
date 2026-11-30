@@ -138,14 +138,18 @@ impl EngineLoop for KvmLoop {
         {
             // enable all features the real cpu has on the vcpu
             let cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES).unwrap();
-            // find the correct entry in the cpuid array
             if cfg!(not(feature = "no_pcid")) {
-                let info_node = cpuid
-                    .as_slice()
-                    .iter()
-                    .find(|candidate| candidate.index == 0 && candidate.function == 7)
-                    .unwrap();
-                if info_node.ebx & 1 << 10 != 0 {
+                // check if pcid is available
+                let has_pcid = cpuid.as_slice().iter().all(|entry| {
+                    if entry.function == 0x1 {
+                        entry.ecx & (1 << 17) != 0
+                    } else if entry.function == 0x7 && entry.index == 0 {
+                        entry.ebx & (1 << 10) != 0
+                    } else {
+                        true
+                    }
+                });
+                if !has_pcid {
                     log::error!("PCID should be settable, but KVM shows not available. Turn off with `no_pcid` feature.");
                     return err_dandelion!(DandelionError::EngineError);
                 }
