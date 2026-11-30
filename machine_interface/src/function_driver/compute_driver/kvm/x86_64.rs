@@ -446,7 +446,7 @@ fn write_gdt_and_idt(memory: &mut [u8]) {
         );
     }
 
-    // Set the revevant parts of the TSS, i.e. the stack address.
+    // Set the relevant parts of the TSS, i.e. the stack address.
     // Since it is a stack, neeeds to be set to top end of page.
     let tss = &mut memory[TSS_START..TSS_START + TSS_SIZE];
     tss[36..44].copy_from_slice(
