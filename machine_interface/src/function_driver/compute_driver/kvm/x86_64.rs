@@ -259,7 +259,7 @@ impl ResetState {
 // Assumes we never have more than one p3 table
 const _: () = assert!(SYSTEM_VIRTUAL_BASE < TABLE_SIZE * HUGE_PAGE);
 // TODO could memoize the p1 base
-pub struct PageMapeIterator<'memory> {
+pub struct PageMapIterator<'memory> {
     p3_base: usize,
     p3_index: usize,
     p2_index: usize,
@@ -267,7 +267,7 @@ pub struct PageMapeIterator<'memory> {
     memory: &'memory [u64],
 }
 
-impl<'memory> PageMapeIterator<'memory> {
+impl<'memory> PageMapIterator<'memory> {
     pub fn new(memory: &'memory [u64], page_table_root: u64) -> Self {
         let p4_physical = (page_table_root & !PAGE_MASK) as usize;
         let p4_base = p4_physical / size_of::<u64>();
@@ -279,7 +279,7 @@ impl<'memory> PageMapeIterator<'memory> {
             p4_base,
             p3_base
         );
-        PageMapeIterator {
+        PageMapIterator {
             p3_base,
             p3_index: 0,
             p2_index: 0,
@@ -289,7 +289,7 @@ impl<'memory> PageMapeIterator<'memory> {
     }
 }
 
-impl<'memory> Iterator for PageMapeIterator<'memory> {
+impl<'memory> Iterator for PageMapIterator<'memory> {
     type Item = (usize, bool, u64);
     fn next(&mut self) -> Option<Self::Item> {
         // make sure we don't index the system pages

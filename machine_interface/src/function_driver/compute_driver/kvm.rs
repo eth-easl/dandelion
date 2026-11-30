@@ -328,7 +328,7 @@ impl EngineLoop for KvmLoop {
 
         // get iterator over the page table after the function ran
         let page_iter =
-            PageMapeIterator::new(kvm_context.backing_memory.get_mut_u64(), page_table_root);
+            PageMapIterator::new(kvm_context.backing_memory.get_mut_u64(), page_table_root);
         for (virtual_address, owned, physical) in page_iter {
             // look up if the overlay already has an entry
             match kvm_context.overlay.entry(virtual_address) {

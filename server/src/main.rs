@@ -232,11 +232,8 @@ fn main() {
         .unwrap()
         .unwrap();
 
-    println!(
-        "ram mode: {}, physical: {}",
-        config.max_ram_multiplier, physical_kib
-    );
-    let max_ram = match config.max_ram_multiplier {
+    println!("ram mode: {}, physical: {}", config.ram_limit, physical_kib);
+    let max_ram = match config.ram_limit {
         RamMode::Absolute(abs) => 1024 * abs,
         RamMode::Relative(factor) => {
             // take fraction and round to 2 MiB boundry

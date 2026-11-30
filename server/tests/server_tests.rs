@@ -324,7 +324,7 @@ mod server_tests {
             .env("RUST_LOG", "debug,multinode=trace")
             .arg("--bin-preload-path")
             .arg(&preload_path)
-            .arg("--max-ram-multiplier")
+            .arg("--ram-limit")
             .arg("abs:300000")
             .arg("--total-cores")
             .arg("1")
@@ -353,7 +353,7 @@ mod server_tests {
             .env("RUST_LOG", "debug,multinode=trace")
             .arg("--bin-preload-path")
             .arg(&preload_path)
-            .arg("--max-ram-multiplier")
+            .arg("--ram-limit")
             .arg("abs:300000")
             .arg("--port")
             .arg(remote_port.to_string())
@@ -389,7 +389,7 @@ mod server_tests {
         let server = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .arg("--max-ram-multiplier")
+            .arg("--ram-limit")
             .arg("abs:300000")
             .spawn()
             .unwrap();
@@ -412,7 +412,7 @@ mod server_tests {
         let server = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .arg("--max-ram-multiplier")
+            .arg("--ram-limit")
             .arg("abs:300000")
             .spawn()
             .unwrap();
@@ -435,7 +435,7 @@ mod server_tests {
         let server = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .arg("--max-ram-multiplier")
+            .arg("--ram-limit")
             .arg("abs:300000")
             .spawn()
             .unwrap();
