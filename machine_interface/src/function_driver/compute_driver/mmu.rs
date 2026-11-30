@@ -189,8 +189,8 @@ struct MmuLoop {
 }
 
 impl EngineLoop for MmuLoop {
-    fn init(core_id: u8) -> DandelionResult<Box<Self>> {
-        return Ok(Box::new(MmuLoop { cpu_slot: core_id }));
+    fn init(core_id: u8) -> DandelionResult<Self> {
+        return Ok(MmuLoop { cpu_slot: core_id });
     }
 
     fn get_engine_type(&self) -> crate::machine_config::EngineType {

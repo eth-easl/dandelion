@@ -18,8 +18,8 @@ use std::{sync::Arc, thread::spawn};
 
 extern crate alloc;
 
-pub trait EngineLoop {
-    fn init(core_id: u8) -> DandelionResult<Box<Self>>;
+pub trait EngineLoop: Sized {
+    fn init(core_id: u8) -> DandelionResult<Self>;
     fn run(
         &mut self,
         config: FunctionConfig,
@@ -141,11 +141,7 @@ mod waker {
     }
 }
 
-fn run_thread<E: EngineLoop>(
-    core_id: u8,
-    mut queue: impl EngineWorkQueue,
-    mut engine_state: Box<E>,
-) {
+fn run_thread<E: EngineLoop>(core_id: u8, mut queue: impl EngineWorkQueue, mut engine_state: E) {
     // set core affinity
     if !core_affinity::set_for_current(core_affinity::CoreId { id: core_id.into() }) {
         log::error!("core received core id that could not be set");
@@ -302,5 +298,5 @@ pub fn start_thread<E: EngineLoop + Send + 'static>(
 ) -> DandelionResult<()> {
     let engine_state = E::init(cpu_slot)?;
     spawn(move || run_thread::<E>(cpu_slot, queue, engine_state));
-    return Ok(());
+    Ok(())
 }

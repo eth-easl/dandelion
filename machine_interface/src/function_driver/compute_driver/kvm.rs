@@ -123,7 +123,7 @@ struct KvmLoop {
 }
 
 impl EngineLoop for KvmLoop {
-    fn init(_core_id: u8) -> DandelionResult<Box<Self>> {
+    fn init(_core_id: u8) -> DandelionResult<Self> {
         let kvm = Kvm::new().unwrap();
         assert_eq!(kvm.get_api_version(), 12);
 
@@ -161,7 +161,7 @@ impl EngineLoop for KvmLoop {
 
         let state = ResetState::new(&vm, &vcpu);
 
-        Ok(Box::new(KvmLoop { vm, vcpu, state }))
+        Ok(KvmLoop { vm, vcpu, state })
     }
 
     fn get_engine_type(&self) -> crate::machine_config::EngineType {
@@ -209,7 +209,7 @@ impl EngineLoop for KvmLoop {
                     slot: 0,
                     flags: 0,
                     guest_phys_addr: 0x0,
-                    memory_size: (kvm_context.backing_memory.get_mut_u64().len() * size_of::<u64>())
+                    memory_size: std::mem::size_of_val(kvm_context.backing_memory.get_mut_u64())
                         as u64,
                     userspace_addr: kvm_context.backing_memory.get_mut_u64().as_ptr() as u64,
                 })

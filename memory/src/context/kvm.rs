@@ -82,7 +82,7 @@ impl Page {
         }
     }
 
-    pub fn get_slice<'this>(&'this self) -> &'this mut [u64] {
+    pub fn get_slice(&mut self) -> &mut [u64] {
         let page_start = **self as usize;
         unsafe {
             core::slice::from_raw_parts_mut(
@@ -105,11 +105,17 @@ pub struct Memory {
 }
 
 impl Memory {
-    fn get_mut_u8<'this>(&'this self) -> &'this mut [u8] {
+    // Need to allow mut from ref, since the memory is hidden behind an Arc for most time.
+    // Ideally everything would be handled via pages, as they make ownership clear, but for that should
+    // build a better page table representation.
+    #[allow(clippy::mut_from_ref)]
+    fn get_mut_u8(&self) -> &mut [u8] {
         unsafe { core::slice::from_raw_parts_mut(self.slice.as_ptr() as *mut _, self.slice.len()) }
     }
 
-    pub fn get_mut_u64<'this>(&'this self) -> &'this mut [u64] {
+    // Need to allow mut from ref, since the memory is hidden behind an Arc for most time.
+    #[allow(clippy::mut_from_ref)]
+    pub fn get_mut_u64(&self) -> &mut [u64] {
         unsafe {
             core::slice::from_raw_parts_mut(
                 self.slice.as_ptr() as *mut u64,
@@ -153,9 +159,9 @@ impl Memory {
             }
         }
         trace!("Dandelion error: Reached Capacity");
-        return err_dandelion!(DandelionError::DomainError(
+        err_dandelion!(DandelionError::DomainError(
             dandelion_commons::DomainError::ReachedCapacity
-        ));
+        ))
     }
 
     fn insert_page(self: &Arc<Self>, physical: u64) {
@@ -247,7 +253,7 @@ impl KvmContext {
             .collect();
         let context_size = overlay
             .last_key_value()
-            .and_then(|(key, _)| Some(*key + PAGE_SIZE))
+            .map(|(key, _)| *key + PAGE_SIZE)
             .unwrap_or(0);
         Context::new(
             ContextType::Kvm(Box::new(Self {
@@ -540,7 +546,7 @@ impl KvmMemoryDomain {
                 page_address = memory[page_address as usize / size_of::<u64>()];
             }
         }
-        assert_eq!(memory.len() * size_of::<u64>(), memory_size);
+        assert_eq!(std::mem::size_of_val(memory), memory_size);
     }
 }
 

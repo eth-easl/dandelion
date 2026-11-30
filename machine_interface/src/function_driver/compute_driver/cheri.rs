@@ -32,8 +32,8 @@ extern "C" {
 struct CheriLoop {}
 
 impl EngineLoop for CheriLoop {
-    fn init(_core_id: u8) -> DandelionResult<Box<Self>> {
-        return Ok(Box::new(CheriLoop {}));
+    fn init(_core_id: u8) -> DandelionResult<Self> {
+        return Ok(CheriLoop {});
     }
 
     fn get_engine_type(&self) -> crate::machine_config::EngineType {
