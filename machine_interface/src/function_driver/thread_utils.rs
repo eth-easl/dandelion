@@ -141,13 +141,16 @@ mod waker {
     }
 }
 
-fn run_thread<E: EngineLoop>(core_id: u8, mut queue: impl EngineWorkQueue) {
+fn run_thread<E: EngineLoop>(
+    core_id: u8,
+    mut queue: impl EngineWorkQueue,
+    mut engine_state: Box<E>,
+) {
     // set core affinity
     if !core_affinity::set_for_current(core_affinity::CoreId { id: core_id.into() }) {
         log::error!("core received core id that could not be set");
         return;
     }
-    let mut engine_state = E::init(core_id).expect("Failed to initialize thread state");
     'engine: loop {
         // TODO catch unwind so we can always return an error or shut down gracefully
         let (args, debt) = waker::manual_pull(&mut queue);
@@ -293,6 +296,11 @@ fn run_thread<E: EngineLoop>(core_id: u8, mut queue: impl EngineWorkQueue) {
     }
 }
 
-pub fn start_thread<E: EngineLoop>(cpu_slot: u8, queue: impl EngineWorkQueue + Send + 'static) {
-    spawn(move || run_thread::<E>(cpu_slot, queue));
+pub fn start_thread<E: EngineLoop + Send + 'static>(
+    cpu_slot: u8,
+    queue: impl EngineWorkQueue + Send + 'static,
+) -> DandelionResult<()> {
+    let engine_state = E::init(cpu_slot)?;
+    spawn(move || run_thread::<E>(cpu_slot, queue, engine_state));
+    return Ok(());
 }

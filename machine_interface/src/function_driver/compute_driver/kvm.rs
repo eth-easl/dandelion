@@ -138,6 +138,18 @@ impl EngineLoop for KvmLoop {
         {
             // enable all features the real cpu has on the vcpu
             let cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES).unwrap();
+            // find the correct entry in the cpuid array
+            if cfg!(not(feature = "no_pcid")) {
+                let info_node = cpuid
+                    .as_slice()
+                    .iter()
+                    .find(|candidate| candidate.index == 0 && candidate.function == 7)
+                    .unwrap();
+                if info_node.ebx & 1 << 10 != 0 {
+                    log::error!("PCID should be settable, but KVM shows not available. Turn off with `no_pcid` feature.");
+                    return err_dandelion!(DandelionError::EngineError);
+                }
+            }
             vcpu.set_cpuid2(&cpuid).unwrap();
             // check that the clock capability is avalilable, so the clock can be set bevore entry
             assert!(kvm.check_extension(kvm_ioctls::Cap::KvmclockCtrl));
@@ -397,8 +409,7 @@ impl Driver for KvmDriver {
         {
             return err_dandelion!(DandelionError::EngineResourceError);
         }
-        start_thread::<KvmLoop>(cpu_slot, queue);
-        Ok(())
+        start_thread::<KvmLoop>(cpu_slot, queue)
     }
 
     // parses an executable,

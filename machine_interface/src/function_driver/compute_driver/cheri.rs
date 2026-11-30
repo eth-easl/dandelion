@@ -127,8 +127,7 @@ impl Driver for CheriDriver {
         {
             return err_dandelion!(DandelionError::EngineResourceError);
         }
-        start_thread::<CheriLoop>(cpu_slot, queue);
-        return Ok(());
+        start_thread::<CheriLoop>(cpu_slot, queue)
     }
 
     // parses an executable,

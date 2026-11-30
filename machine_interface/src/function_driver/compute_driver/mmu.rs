@@ -282,8 +282,7 @@ impl Driver for MmuDriver {
         {
             return err_dandelion!(DandelionError::EngineResourceError);
         }
-        start_thread::<MmuLoop>(cpu_slot, queue);
-        return Ok(());
+        start_thread::<MmuLoop>(cpu_slot, queue)
     }
 
     // parses an executable,
