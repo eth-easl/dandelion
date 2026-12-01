@@ -695,28 +695,14 @@ async fn resolve_io_item_exactly_once(
     let (input_position, input_context) = match input_result {
         Ok(input) => input,
         Err(error) => {
-            let coordinated_error = coordination_error(error.to_string());
-            if won_coordination {
-                // Waiters must not hang if the winner cannot even load its input.
-                if let (Some(remote_client), Some(owner_node_id)) =
-                    (&remote_client, coordination_owner)
-                {
-                    remote_client
-                        .publish_io_resolution(IoCoordinationCompletion {
-                            owner_node_id,
-                            key: coordination_key,
-                            outcome: IoCompletionOutcome::Failed(error.to_string()),
-                            recorder: None,
-                            claim_id,
-                        })
-                        .await?;
-                }
+            if let (Some(remote_client), Some(owner_node_id), Some(claim_id)) =
+                (&remote_client, coordination_owner, claim_id)
+            {
+                remote_client
+                    .release_io_claim(owner_node_id, coordination_key, claim_id)
+                    .await?;
             }
-            return if won_coordination {
-                Err(coordinated_error)
-            } else {
-                Err(error)
-            };
+            return Err(error);
         }
     };
 

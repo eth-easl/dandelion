@@ -170,8 +170,14 @@ message IoResolveResponse {
         RemoteData completed = 4;
         string failed = 5;
         IoResolveRetry retry = 6;
+        string input_lost = 8;
     }
     IoClaimId claim_id = 7;
+}
+
+message IoReleaseRequest {
+    IoCoordinationKey key = 1;
+    IoClaimId claim_id = 2;
 }
 
 message IoResolvedOutputs {

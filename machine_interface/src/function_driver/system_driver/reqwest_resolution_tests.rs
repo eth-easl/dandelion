@@ -180,6 +180,16 @@ impl RemoteDataClient for GatedRemoteClient {
     }
 
     #[cfg(feature = "exactly-once")]
+    fn release_io_claim(
+        &self,
+        _owner_node_id: u64,
+        _key: crate::composition::IoRequest,
+        _claim_id: crate::composition::IoClaimId,
+    ) -> Pin<Box<dyn Future<Output = DandelionResult<()>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    #[cfg(feature = "exactly-once")]
     fn clear_io_coordination(
         &self,
         _run_id: dandelion_commons::RunId,

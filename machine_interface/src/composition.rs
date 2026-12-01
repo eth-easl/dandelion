@@ -384,6 +384,14 @@ pub trait RemoteDataClient: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = DandelionResult<()>> + Send + '_>>;
 
     #[cfg(feature = "exactly-once")]
+    fn release_io_claim(
+        &self,
+        owner_node_id: u64,
+        key: IoRequest,
+        claim_id: IoClaimId,
+    ) -> Pin<Box<dyn Future<Output = DandelionResult<()>> + Send + '_>>;
+
+    #[cfg(feature = "exactly-once")]
     fn clear_io_coordination(
         &self,
         run_id: dandelion_commons::RunId,

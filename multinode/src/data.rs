@@ -148,6 +148,7 @@ enum IoResolveWireResponse {
     },
     Failed(String),
     Retry,
+    InputLost(String),
 }
 
 #[cfg(feature = "exactly-once")]
@@ -435,6 +436,9 @@ fn encode_io_resolve_response(response: &IoResolveWireResponse) -> Vec<u8> {
         }
         // Transient; worker should retry.
         IoResolveWireResponse::Retry => io_resolve_response::Response::Retry(IoResolveRetry {}),
+        IoResolveWireResponse::InputLost(error) => {
+            io_resolve_response::Response::InputLost(error.clone())
+        }
     };
     crate::proto::IoResolveResponse {
         response: Some(response),
@@ -486,6 +490,9 @@ fn decode_io_resolve_response(bytes: &[u8]) -> Result<IoResolveWireResponse, Str
         }
         // Transient; worker should retry.
         Some(io_resolve_response::Response::Retry(_)) => Ok(IoResolveWireResponse::Retry),
+        Some(io_resolve_response::Response::InputLost(error)) => {
+            Ok(IoResolveWireResponse::InputLost(error))
+        }
         None => Err("I/O resolve response missing oneof".to_string()),
     }
 }
@@ -506,6 +513,25 @@ fn encode_io_resolved_request(request: &IoResolvedWireRequest) -> Result<Vec<u8>
         claim_id: request.claim_id.map(Into::into),
     }
     .encode_to_vec())
+}
+
+#[cfg(feature = "exactly-once")]
+fn encode_io_release_request(key: &IoRequest, claim_id: IoClaimId) -> Result<Vec<u8>, String> {
+    Ok(crate::proto::IoReleaseRequest {
+        key: Some(proto_coordination_key(key)?),
+        claim_id: Some(claim_id.into()),
+    }
+    .encode_to_vec())
+}
+
+#[cfg(feature = "exactly-once")]
+fn decode_io_release_request(bytes: &[u8]) -> Result<(IoRequest, IoClaimId), String> {
+    let request = crate::proto::IoReleaseRequest::decode(bytes)
+        .map_err(|error| format!("Invalid I/O release protobuf: {}", error))?;
+    Ok((
+        coordination_key_from_proto(request.key.ok_or("I/O release missing key")?)?,
+        request.claim_id.ok_or("I/O release missing claim ID")?.into(),
+    ))
 }
 
 #[cfg(feature = "exactly-once")]
@@ -547,14 +573,8 @@ async fn registry_resolution_response(
             {
                 Ok(input) => input,
                 Err(error) => {
-                    // Publish failure so waiters are not left hanging.
-                    let message = error.to_string();
-                    registry.publish_io_resolution_inner(
-                        key,
-                        Some(claim_id),
-                        Err(message.clone()),
-                    )?;
-                    return Ok(IoResolveWireResponse::Failed(message));
+                    registry.release_io_claim(&key, claim_id);
+                    return Ok(IoResolveWireResponse::InputLost(error.to_string()));
                 }
             };
             IoResolveWireResponse::Execute { input, claim_id }
@@ -1623,6 +1643,21 @@ impl ExportRegistry {
     }
 
     #[cfg(feature = "exactly-once")]
+    fn release_io_claim(&self, key: &IoRequest, claim_id: IoClaimId) {
+        let mut inner = self.inner.lock().unwrap();
+        if matches!(
+            inner.io_resolutions.get(&key.id),
+            Some(IoResolutionState::Running { claim_id: running, .. }) if *running == claim_id
+        ) {
+            if let Some(IoResolutionState::Running { result, .. }) =
+                inner.io_resolutions.remove(&key.id)
+            {
+                result.send_replace(Some(SharedIoResult::Retry));
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "exactly-once"))]
     fn publish_io_resolution_inner(
         &self,
         key: IoRequest,
@@ -3342,6 +3377,11 @@ impl RemoteDataClient for HttpRemoteDataClient {
                     IoResolveOutcome::Completed { data }
                 }
                 IoResolveWireResponse::Failed(error) => IoResolveOutcome::Failed(error),
+                IoResolveWireResponse::InputLost(error) => {
+                    return err_dandelion!(DandelionError::Multinode(MultinodeError::DataLost(
+                        error
+                    )))
+                }
                 IoResolveWireResponse::Retry => unreachable!("retry responses are handled above"),
             })
         })
@@ -3523,6 +3563,38 @@ impl RemoteDataClient for HttpRemoteDataClient {
     }
 
     #[cfg(feature = "exactly-once")]
+    fn release_io_claim(
+        &self,
+        owner_node_id: u64,
+        key: IoRequest,
+        claim_id: IoClaimId,
+    ) -> Pin<Box<dyn Future<Output = DandelionResult<()>> + Send + '_>> {
+        Box::pin(async move {
+            if owner_node_id == self.local_registry.node_id {
+                self.local_registry.release_io_claim(&key, claim_id);
+                return Ok(());
+            }
+            let url = self.io_url(owner_node_id, "release")?;
+            let body = encode_io_release_request(&key, claim_id).map_err(|error| {
+                dandelion_err!(DandelionError::Multinode(MultinodeError::ProtocolError(
+                    error
+                )))
+            })?;
+            loop {
+                match self.client.post(&url).body(body.clone()).send().await {
+                    Ok(response) if response.status().is_success() => return Ok(()),
+                    Ok(response) => warn!(
+                        "Owner rejected I/O claim release with {}, retrying",
+                        response.status()
+                    ),
+                    Err(error) => debug!("I/O claim release failed, retrying: {}", error),
+                }
+                tokio::time::sleep(DURABLE_FETCH_RETRY_INTERVAL).await;
+            }
+        })
+    }
+
+    #[cfg(feature = "exactly-once")]
     fn clear_io_coordination(
         &self,
         run_id: dandelion_commons::RunId,
@@ -3659,6 +3731,24 @@ async fn handle_io_resolved(
             Ok(response)
         }
         Err(error) => bad_request(format!("Failed to commit I/O completion: {}", error)),
+    }
+}
+
+#[cfg(feature = "exactly-once")]
+async fn handle_io_release(
+    req: Request<Incoming>,
+    export_registry: &ExportRegistry,
+) -> Result<Response<ExportedBody>, Infallible> {
+    let body = match read_request_body(req).await {
+        Ok(body) => body,
+        Err(error) => return bad_request(error),
+    };
+    match decode_io_release_request(&body) {
+        Ok((key, claim_id)) => {
+            export_registry.release_io_claim(&key, claim_id);
+            Ok(Response::new(ExportedBody::from_bytes(Vec::new())))
+        }
+        Err(error) => bad_request(format!("Invalid I/O release: {}", error)),
     }
 }
 
@@ -3822,6 +3912,10 @@ async fn service(
         #[cfg(feature = "exactly-once")]
         "/io/resolved" if req.method() == Method::POST => {
             handle_io_resolved(req, &export_registry).await
+        }
+        #[cfg(feature = "exactly-once")]
+        "/io/release" if req.method() == Method::POST => {
+            handle_io_release(req, &export_registry).await
         }
         path => handle_exported_data(req, path, export_registry, permit).await,
     }
@@ -4862,7 +4956,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inline_input_failure_wakes_waiters_and_becomes_terminal() {
+    async fn inline_input_failure_releases_claim_and_reports_lost_input() {
         let registry = ExportRegistry::new(3);
         let key = coordination_key();
         let missing = IoRemoteRef {
@@ -4882,14 +4976,62 @@ mod tests {
         let response = registry_resolution_response(&registry, key.clone(), winner, 0)
             .await
             .unwrap();
-        assert!(matches!(response, IoResolveWireResponse::Failed(_)));
+        assert!(matches!(response, IoResolveWireResponse::InputLost(_)));
+        assert_eq!(
+            response,
+            decode_io_resolve_response(&encode_io_resolve_response(&response)).unwrap()
+        );
 
         waiter.changed().await.unwrap();
-        let waiter_outcome = waiter.borrow().clone();
-        assert!(matches!(waiter_outcome, Some(SharedIoResult::Failed(_))));
+        assert_eq!(Some(SharedIoResult::Retry), waiter.borrow().clone());
         assert!(matches!(
             registry.begin_io_resolution(key, 0, None).unwrap(),
-            RegistryIoResolution::Failed(_)
+            RegistryIoResolution::Execute(None, _)
+        ));
+    }
+
+    #[tokio::test]
+    async fn released_claim_elects_new_winner_and_stale_release_is_ignored() {
+        let registry = ExportRegistry::new(1);
+        let key = coordination_key();
+        let RegistryIoResolution::Execute(None, first_claim) = registry
+            .begin_io_resolution_from_node(key.clone(), 0, 2, 1, None)
+            .unwrap()
+        else {
+            panic!("first resolve should win");
+        };
+        let mut waiter = match registry
+            .begin_io_resolution_from_node(key.clone(), 0, 3, 1, None)
+            .unwrap()
+        {
+            RegistryIoResolution::Wait(waiter) => waiter,
+            _ => panic!("second worker should wait"),
+        };
+
+        let (decoded_key, decoded_claim) =
+            decode_io_release_request(&encode_io_release_request(&key, first_claim).unwrap())
+                .unwrap();
+        assert_eq!(key, decoded_key);
+        assert_eq!(first_claim, decoded_claim);
+
+        registry.release_io_claim(&key, first_claim);
+        waiter.changed().await.unwrap();
+        assert_eq!(Some(SharedIoResult::Retry), waiter.borrow().clone());
+
+        let RegistryIoResolution::Execute(None, second_claim) = registry
+            .begin_io_resolution_from_node(key.clone(), 0, 3, 1, None)
+            .unwrap()
+        else {
+            panic!("released key should elect a new winner");
+        };
+        assert_ne!(first_claim, second_claim);
+
+        registry.release_io_claim(&key, first_claim);
+        assert!(matches!(
+            registry
+                .begin_io_resolution_from_node(key, 0, 4, 1, None)
+                .unwrap(),
+            RegistryIoResolution::Wait(_)
         ));
     }
 
