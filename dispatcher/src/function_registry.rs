@@ -5,7 +5,7 @@ use dandelion_commons::{
 use dparser::print_errors;
 use log::{debug, error, info};
 use machine_interface::{
-    composition::Composition,
+    composition::{Composition, LocalCompositionSet},
     function_driver::{
         functions::{FunctionAlternative, SystemFunction},
         system_driver::SYSTEM_FUNCTIONS,
@@ -66,7 +66,7 @@ pub struct CompositionInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportedMetadata {
-    pub input_sets: Vec<String>,
+    pub input_sets: Vec<(String, Option<Vec<(String, Vec<u8>)>>)>,
     pub output_sets: Vec<String>,
     pub min_set_bytes: Vec<usize>,
 }
@@ -210,24 +210,31 @@ struct PersistedCompositionSource {
     source: String,
 }
 
-fn metadata_snapshot(metadata: &Metadata) -> ExportedMetadata {
-    ExportedMetadata {
-        input_sets: metadata
-            .input_sets
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect(),
+fn metadata_snapshot(metadata: &Metadata) -> DandelionResult<ExportedMetadata> {
+    let input_sets = metadata
+        .input_sets
+        .iter()
+        .map(|(name, static_set)| {
+            let items = static_set
+                .as_ref()
+                .map(LocalCompositionSet::to_byte_items)
+                .transpose()?;
+            Ok((name.clone(), items))
+        })
+        .collect::<DandelionResult<_>>()?;
+    Ok(ExportedMetadata {
+        input_sets,
         output_sets: metadata.output_sets.clone(),
         min_set_bytes: metadata.min_set_bytes.clone(),
-    }
+    })
 }
 
-fn metadata_from_persisted(metadata: ExportedMetadata) -> Metadata {
+pub fn metadata_from_exported(metadata: ExportedMetadata) -> Metadata {
     Metadata {
         input_sets: metadata
             .input_sets
             .into_iter()
-            .map(|name| (name, None))
+            .map(|(name, items)| (name, items.map(LocalCompositionSet::from_byte_items)))
             .collect(),
         output_sets: metadata.output_sets,
         min_set_bytes: metadata.min_set_bytes,
@@ -494,7 +501,7 @@ impl FunctionRegistry {
                     &mut lock_guard,
                     Arc::new(registration.name.clone()),
                     func_alt,
-                    metadata_from_persisted(registration.metadata.clone()),
+                    metadata_from_exported(registration.metadata.clone()),
                 )?;
             }
         }
@@ -614,7 +621,7 @@ impl FunctionRegistry {
                 }
                 Ok(ExportedFunctionRegistration {
                     name: (**function_id).clone(),
-                    metadata: metadata_snapshot(&func_info.metadata),
+                    metadata: metadata_snapshot(&func_info.metadata)?,
                     alternatives,
                 })
             }
@@ -657,7 +664,7 @@ impl FunctionRegistry {
             context_size,
             path: path.clone(),
             binary_sha256: hash_file(Path::new(&path))?,
-            metadata: metadata_snapshot(&metadata),
+            metadata: metadata_snapshot(&metadata)?,
         };
 
         let func_alt = FunctionAlternative::new_unloaded(
@@ -748,5 +755,83 @@ impl FunctionRegistry {
             .read()
             .expect("Function registry lock is poisoned!");
         lock_guard.contains_key(function_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use machine_interface::machine_config::get_available_domains;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dandelion_registry_{}_{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn static_metadata() -> ExportedMetadata {
+        ExportedMetadata {
+            input_sets: vec![
+                (
+                    "config".to_string(),
+                    Some(vec![
+                        ("first".to_string(), vec![1, 2, 3]),
+                        ("second".to_string(), b"static input".to_vec()),
+                    ]),
+                ),
+                ("dynamic".to_string(), None),
+            ],
+            output_sets: vec!["out".to_string()],
+            min_set_bytes: vec![],
+        }
+    }
+
+    #[test]
+    fn exported_metadata_round_trips_static_sets() {
+        let expected = static_metadata();
+        let metadata = metadata_from_exported(expected.clone());
+        assert_eq!(metadata_snapshot(&metadata).unwrap(), expected);
+    }
+
+    #[test]
+    fn restored_registry_keeps_static_input_sets() {
+        let dir = temp_dir("static_sets");
+        let snapshot_path = dir.join("registry.json");
+        let binary_path = dir.join("function.bin");
+        fs::write(&binary_path, b"binary").unwrap();
+        let domains = get_available_domains(BTreeMap::new());
+        let function_id = Arc::new("static_function".to_string());
+
+        let registry = FunctionRegistry::new();
+        registry.enable_persistence(snapshot_path.clone()).unwrap();
+        registry
+            .insert_function(
+                function_id.clone(),
+                EngineType::System,
+                domains[EngineType::System.get_domain_type() as usize].clone(),
+                0,
+                binary_path.to_str().unwrap().to_string(),
+                metadata_from_exported(static_metadata()),
+            )
+            .unwrap();
+        assert_eq!(
+            registry.export_function(&function_id).unwrap().metadata,
+            static_metadata()
+        );
+
+        let restored = FunctionRegistry::new();
+        restored
+            .load_or_enable_persistence(snapshot_path, &domains)
+            .unwrap();
+        assert_eq!(
+            restored.export_function(&function_id).unwrap().metadata,
+            static_metadata()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

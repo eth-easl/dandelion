@@ -222,6 +222,20 @@ impl LocalCompositionSet {
             set_name: String::new(),
         }
     }
+
+    pub fn to_byte_items(&self) -> DandelionResult<Vec<(String, Vec<u8>)>> {
+        self.item_list
+            .iter()
+            .map(|(item, context)| {
+                let bytes = crate::memory_domain::ContextTrait::get_chunk_ref(
+                    context.as_ref(),
+                    item.data.offset,
+                    item.data.size,
+                )?;
+                Ok((item.ident.clone(), bytes.to_vec()))
+            })
+            .collect()
+    }
 }
 
 /// Iterator over a reference of the composition set, not taking ownership

@@ -22,7 +22,7 @@ use dandelion_commons::{
 };
 use dispatcher::{
     dispatcher::Dispatcher,
-    function_registry::ExportedFunctionRegistration,
+    function_registry::{metadata_from_exported, ExportedFunctionRegistration},
     queue::{get_engine_flag, WorkQueue},
 };
 use log::{debug, error, info, trace, warn};
@@ -1305,17 +1305,7 @@ fn register_exported_function(
                 )),
             ))
         })?;
-        let metadata = machine_interface::function_driver::Metadata {
-            input_sets: exported
-                .metadata
-                .input_sets
-                .iter()
-                .cloned()
-                .map(|name| (name, None))
-                .collect(),
-            output_sets: exported.metadata.output_sets.clone(),
-            min_set_bytes: exported.metadata.min_set_bytes.clone(),
-        };
+        let metadata = metadata_from_exported(exported.metadata.clone());
         match dispatcher.insert_function(
             function_name.clone(),
             engine_type,
