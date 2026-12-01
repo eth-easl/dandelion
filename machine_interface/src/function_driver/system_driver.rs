@@ -134,7 +134,7 @@ impl std::str::FromStr for IoPath {
     }
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 #[derive(Debug, Clone)]
 pub struct IoCoordination {
     pub id: crate::composition::IoRequestId,
@@ -145,7 +145,7 @@ pub struct IoCoordination {
     pub owner_node_id: Option<u64>,
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 #[derive(Debug, Clone)]
 pub struct CoordinatedIoData {
     pub coordination: IoCoordination,
@@ -202,7 +202,7 @@ pub fn async_io_policy(_run_id: RunId) -> AsyncIoPolicy {
     UncoordinatedIo
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 #[derive(Debug, Clone)]
 pub struct RecoverableIo {
     pub run_id: RunId,
@@ -220,14 +220,12 @@ pub fn async_io_policy(run_id: RunId) -> AsyncIoPolicy {
     }
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 impl IoReferencePolicy for RecoverableIo {
-    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     fn restored_call(&self) -> Option<Vec<Option<CompositionSet>>> {
         recovery_log::recovered_io_call(self.run_id, &self.io_path)
     }
 
-    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     fn record_call_size(&self, function: SystemFunction, n: usize) {
         recovery_log::record_io_call_size(self.run_id, self.io_path.clone(), function, n);
     }

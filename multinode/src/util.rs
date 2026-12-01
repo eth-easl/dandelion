@@ -164,14 +164,14 @@ pub(crate) fn system_function_ptod(proto_function: i32) -> DandelionResult<Syste
     }
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 pub(crate) fn io_path_dtop(
     path: &machine_interface::function_driver::system_driver::IoPath,
 ) -> Vec<u64> {
     path.indices().iter().map(|&index| index as u64).collect()
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 pub(crate) fn io_path_ptod(
     path: Vec<u64>,
 ) -> machine_interface::function_driver::system_driver::IoPath {
@@ -247,7 +247,7 @@ fn try_item_data_dtop(
                 }))),
             })
         }
-        #[cfg(feature = "at-least-once")]
+        #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
         ItemData::CoordinatedIoData(coordinated) => {
             let coordination = coordinated.coordination;
             let IoData {
@@ -345,7 +345,7 @@ fn item_data_and_ref(
                 remote_data,
             )
         }
-        #[cfg(feature = "at-least-once")]
+        #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
         ItemData::CoordinatedIoData(coordinated) => {
             // TODO for data we want to send along: fuse with serialization, so we can use the `resolved` without race conditions
             let coordination = &coordinated.coordination;
@@ -459,7 +459,7 @@ fn item_data_ptod(
             // last_end_offset = end_offset;
             result
         }
-        #[cfg(feature = "at-least-once")]
+        #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
         item_data::Data::CoordinatedIoData(io_data) => {
             let proto::IoData {
                 function,
@@ -505,9 +505,9 @@ fn item_data_ptod(
                 0,
             )
         }
-        #[cfg(not(feature = "at-least-once"))]
+        #[cfg(not(any(feature = "checkpointed-at-least-once", feature = "exactly-once")))]
         item_data::Data::CoordinatedIoData(_) => {
-            unreachable!("recoverable I/O requires at-least-once")
+            unreachable!("recoverable I/O requires checkpointed at-least-once or exactly-once")
         }
         item_data::Data::RemoteData(remote_data) => (
             ItemData::RemoteData(remote_data_ptod(remote_data, delete_sender)),
@@ -680,7 +680,10 @@ pub fn unpack_metadata_size_and_flags(packed: u64) -> (u32, u32) {
     (size, flags)
 }
 
-#[cfg(all(test, feature = "at-least-once"))]
+#[cfg(all(
+    test,
+    any(feature = "checkpointed-at-least-once", feature = "exactly-once")
+))]
 mod positional_tests {
     use super::*;
     use machine_interface::function_driver::system_driver::{CoordinatedIoData, IoCoordination};

@@ -1,4 +1,4 @@
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 use crate::proto::{IoCompletionAcknowledgement, IoCompletionDelivery};
 use crate::{
     data::ExportRegistry,
@@ -26,7 +26,7 @@ use dispatcher::{
     queue::{get_engine_flag, WorkQueue},
 };
 use log::{debug, error, info, trace, warn};
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 use machine_interface::function_driver::system_driver::recovery_log::{
     format_io_completion_line, parse_io_completion_line, IoCompletionDisposition, IoRequestId,
 };
@@ -37,7 +37,7 @@ use machine_interface::{
     promise::Debt,
 };
 use prost::bytes::{Bytes, BytesMut};
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 use std::collections::HashSet;
 use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap},
@@ -575,13 +575,13 @@ async fn remote_queue_server_logic(
                         export_registry.complete_io_replay(node_id, io_session);
                     }
                     remote_message::RemoteMessage::IoCompletion(delivery) => {
-                        #[cfg(not(feature = "at-least-once"))]
+                        #[cfg(not(any(feature = "checkpointed-at-least-once", feature = "exactly-once")))]
                         {
                             let _ = delivery;
                             warn!("Ignoring exactly-once I/O completion in this build");
                             continue;
                         }
-                        #[cfg(feature = "at-least-once")]
+                        #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
                         {
                             debug_assert!(data_option.is_none());
                             let record = match parse_io_completion_line(&delivery.journal_line) {
@@ -990,7 +990,7 @@ async fn remote_queue_client_sender(
     }
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 async fn io_completion_delivery_loop(
     export_registry: ExportRegistry,
     sender: mpsc::Sender<remote_message::RemoteMessage>,
@@ -1484,13 +1484,13 @@ async fn remote_queue_client_logic(
                         }
                     }
                     queue_message::QueueMessage::IoCompletionAck(acknowledgement) => {
-                        #[cfg(not(feature = "at-least-once"))]
+                        #[cfg(not(any(feature = "checkpointed-at-least-once", feature = "exactly-once")))]
                         {
                             let _ = acknowledgement;
                             warn!("Ignoring exactly-once I/O acknowledgement in this build");
                             continue;
                         }
-                        #[cfg(feature = "at-least-once")]
+                        #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
                         {
                             let run_id = match acknowledgement.run_id.parse() {
                                 Ok(run_id) => run_id,
@@ -1838,7 +1838,7 @@ pub async fn remote_queue_client(
         write_socket,
         remote_message_reciever,
     ));
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     let io_completion_delivery_handle = spawn(io_completion_delivery_loop(
         export_registry.clone(),
         remote_message_sender.clone(),
@@ -1898,7 +1898,7 @@ pub async fn remote_queue_client(
     // The logic loop returned because the connection was lost or shutdown on purpose, stop the helper tasks so they do not
     // linger waiting on a dead socket or closed channels.
     sender_handle.abort();
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     io_completion_delivery_handle.abort();
     receiver_handle.abort();
     core_count_handle.abort();

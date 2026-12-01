@@ -362,7 +362,7 @@ pub trait RemoteDataClient: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = DandelionResult<Option<usize>>> + Send + '_>>;
 
     /// Persists successful lazy-I/O outputs locally and queues their delivery to the owner.
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     fn publish_io_completion(
         &self,
         completion: IoCoordinationCompletion,
@@ -512,7 +512,7 @@ pub enum ItemData {
     RemoteData(RemoteData),
     /// Data that needs to be fetched using an IO function.
     IoData(IoData),
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     CoordinatedIoData(crate::function_driver::system_driver::CoordinatedIoData),
 }
 
@@ -695,7 +695,7 @@ impl core::fmt::Display for CompositionSet {
                     context.context, context.size, context.state
                 ),
                 ItemData::IoData(data) => write!(f, "IoData: {:?}", data),
-                #[cfg(feature = "at-least-once")]
+                #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
                 ItemData::CoordinatedIoData(data) => write!(f, "CoordinatedIoData: {:?}", data),
                 ItemData::RemoteData(data) => write!(f, "RemoteData: {:?})", data),
             }?;

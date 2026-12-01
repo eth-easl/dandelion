@@ -13,7 +13,7 @@ use crate::{
     promise::Debt,
     DataItem, Position,
 };
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 use crate::{
     composition::{IoCompletedOutput, IoCompletionOutcome, IoCoordinationCompletion, IoRequest},
     function_driver::system_driver::{CoordinatedIoData, IoCoordination},
@@ -444,7 +444,7 @@ async fn resolve_original_io_data(
                 .map(|(context, position)| (position, context))
         }
         ItemData::IoData(nested) => Box::pin(resolve_io_item(nested, client)).await,
-        #[cfg(feature = "at-least-once")]
+        #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
         ItemData::CoordinatedIoData(nested) => {
             Box::pin(resolve_checkpointed_io_item(nested, client)).await
         }
@@ -509,7 +509,7 @@ async fn resolve_io_item(
     ))
 }
 
-#[cfg(all(feature = "at-least-once", not(feature = "exactly-once")))]
+#[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
 async fn resolve_checkpointed_io_item(
     io_data: CoordinatedIoData,
     client: HttpClient,
@@ -873,7 +873,7 @@ async fn resolve_all_sets(
                             Ok((set_index, item_index, item, ItemData::LocalData(context)))
                         }));
                     }
-                    #[cfg(feature = "at-least-once")]
+                    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
                     ItemData::CoordinatedIoData(io_data) => {
                         let permit = semaphore.clone().acquire_owned().await.unwrap();
                         let client_clone = client.clone();

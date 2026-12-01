@@ -7,19 +7,18 @@ use hyper::{
     Method, Request, Response, StatusCode,
 };
 use log::{debug, error, trace, warn};
-#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
-use machine_interface::function_driver::system_driver::recovery_log::accept_local_io_completion_record;
 #[cfg(feature = "at-least-once")]
+use machine_interface::composition::IoClaimId;
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 use machine_interface::{
     composition::{
-        IoClaimId, IoCompletedOutput, IoCompletionOutcome, IoCoordinationCompletion, IoRequest,
-        IoRequestId,
+        IoCompletedOutput, IoCompletionOutcome, IoCoordinationCompletion, IoRequest, IoRequestId,
     },
     function_driver::system_driver::{
         get_system_function_output_sets,
         recovery_log::{
-            accept_delivered_io_completion_record, format_io_completion_line,
-            parse_io_completion_line,
+            accept_delivered_io_completion_record, accept_local_io_completion_record,
+            format_io_completion_line, parse_io_completion_line,
         },
         IoCompletionData, IoCompletionDisposition, IoCompletionItem, IoCompletionOutputSet,
         IoCompletionRecord,
@@ -45,7 +44,7 @@ use prost::bytes;
 use prost::Message;
 #[cfg(any(
     feature = "exactly-once",
-    all(feature = "at-least-once", feature = "timestamp")
+    all(feature = "checkpointed-at-least-once", feature = "timestamp")
 ))]
 use std::collections::HashMap;
 #[cfg(feature = "exactly-once")]
@@ -73,7 +72,7 @@ use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore},
 };
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IoRemoteRef {
     node_id: u64,
@@ -82,7 +81,7 @@ struct IoRemoteRef {
     size: usize,
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 impl IoRemoteRef {
     #[cfg(feature = "exactly-once")]
     fn from_remote(data: &RemoteData, size: usize) -> Self {
@@ -204,7 +203,7 @@ enum IoCommitDecision {
 }
 
 /// Local writes are assumed to succeed, so a failed one stops the node like a crash.
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 pub(crate) fn stop_on_storage_failure(context: &str, error: &dandelion_commons::DError) -> ! {
     log::error!("{}: {}. Stopping the node.", context, error);
     std::process::abort()
@@ -259,7 +258,7 @@ fn io_claim_lost_error() -> dandelion_commons::DError {
     export_registry_error("I/O claim was taken over by another worker")
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 async fn run_io_commit_task<T: Send + 'static>(
     commit: impl Future<Output = DandelionResult<T>> + Send + 'static,
 ) -> DandelionResult<T> {
@@ -530,7 +529,10 @@ fn decode_io_release_request(bytes: &[u8]) -> Result<(IoRequest, IoClaimId), Str
         .map_err(|error| format!("Invalid I/O release protobuf: {}", error))?;
     Ok((
         coordination_key_from_proto(request.key.ok_or("I/O release missing key")?)?,
-        request.claim_id.ok_or("I/O release missing claim ID")?.into(),
+        request
+            .claim_id
+            .ok_or("I/O release missing claim ID")?
+            .into(),
     ))
 }
 
@@ -610,7 +612,7 @@ async fn registry_resolution_response(
     })
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 fn completion_record(
     key: &IoRequest,
     outputs: &[IoRemoteRef],
@@ -769,7 +771,7 @@ const DURABLE_DATA_FILE_EXTENSION: &str = "data";
 const NEXT_DURABLE_DATA_ID_FILE: &str = "next_data_id";
 #[cfg(feature = "at-least-once")]
 const DURABLE_DATA_ID_BLOCK_SIZE: u64 = 4096;
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 const IO_COMPLETION_JOURNAL_FILE: &str = "io_completions.log";
 
 #[cfg(feature = "at-least-once")]
@@ -1039,14 +1041,14 @@ async fn load_durable_exports(
     Ok((durable_data, next_data_id, reserved_until))
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 #[derive(Clone)]
 struct IoCompletionJournalEntry {
     record: IoCompletionRecord,
     discarded: bool,
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 impl IoCompletionJournalEntry {
     const DISCARD_PREFIX: &'static str = "discarded ";
 
@@ -1068,7 +1070,7 @@ impl IoCompletionJournalEntry {
     }
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 async fn load_io_completion_journal(
     directory: &Path,
 ) -> DandelionResult<Vec<IoCompletionJournalEntry>> {
@@ -1138,27 +1140,27 @@ struct DurableExportStore {
     reserved_until: u64,
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 struct PendingDurableExport {
     #[cfg(feature = "exactly-once")]
     run_id: dandelion_commons::RunId,
     data_ids: Vec<u64>,
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 struct PreparedDurableOutput {
     data_id: u64,
     size: usize,
     bytes: Vec<u8>,
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 struct CommittedDurableExport {
     batch_id: u64,
     references: Vec<IoRemoteRef>,
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 async fn cleanup_durable_export_files(directory: &Path, data_ids: &[u64]) -> DandelionResult<()> {
     for data_id in data_ids {
         let path = durable_data_path(directory, *data_id);
@@ -1180,7 +1182,7 @@ async fn cleanup_durable_export_files(directory: &Path, data_ids: &[u64]) -> Dan
     sync_checkpoint_directory(directory).await
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 fn write_export_batch_blocking(
     directory: &Path,
     outputs: &[PreparedDurableOutput],
@@ -1196,7 +1198,7 @@ fn write_export_batch_blocking(
     Ok(())
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 async fn write_export_batch(
     directory: &Path,
     outputs: Vec<PreparedDurableOutput>,
@@ -1218,7 +1220,10 @@ async fn write_export_batch(
     result
 }
 
-#[cfg(all(feature = "at-least-once", test))]
+#[cfg(all(
+    any(feature = "checkpointed-at-least-once", feature = "exactly-once"),
+    test
+))]
 async fn write_durable_export_batch(
     directory: &Path,
     outputs: Vec<PreparedDurableOutput>,
@@ -1226,7 +1231,7 @@ async fn write_durable_export_batch(
     write_export_batch(directory, outputs, true).await
 }
 
-#[cfg(feature = "at-least-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 async fn write_checkpoint_export_batch(
     directory: &Path,
     outputs: Vec<PreparedDurableOutput>,
@@ -1239,11 +1244,14 @@ struct ExportRegistryInner {
     transient_data: BTreeMap<u64, ExportedData>,
     #[cfg(feature = "at-least-once")]
     durable_data: BTreeMap<u64, ExportedData>,
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     pending_durable_exports: BTreeMap<u64, PendingDurableExport>,
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     pending_io_completions: Vec<IoCompletionJournalEntry>,
-    #[cfg(all(feature = "at-least-once", feature = "timestamp"))]
+    #[cfg(all(
+        any(feature = "checkpointed-at-least-once", feature = "exactly-once"),
+        feature = "timestamp"
+    ))]
     pending_io_completion_recorders:
         HashMap<(IoRequestId, Option<IoClaimId>), dandelion_commons::records::Recorder>,
     #[cfg(feature = "exactly-once")]
@@ -1268,7 +1276,7 @@ pub struct ExportRegistry {
     incarnation: u64,
     empty_notifier: Arc<Notify>,
     inner: Arc<Mutex<ExportRegistryInner>>,
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     pending_io_completions_changed: Arc<Notify>,
     #[cfg(feature = "at-least-once")]
     durable_io_lock: Arc<AsyncMutex<()>>,
@@ -1287,11 +1295,14 @@ impl ExportRegistry {
                 transient_data: BTreeMap::new(),
                 #[cfg(feature = "at-least-once")]
                 durable_data: BTreeMap::new(),
-                #[cfg(feature = "at-least-once")]
+                #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
                 pending_durable_exports: BTreeMap::new(),
-                #[cfg(feature = "at-least-once")]
+                #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
                 pending_io_completions: Vec::new(),
-                #[cfg(all(feature = "at-least-once", feature = "timestamp"))]
+                #[cfg(all(
+                    any(feature = "checkpointed-at-least-once", feature = "exactly-once"),
+                    feature = "timestamp"
+                ))]
                 pending_io_completion_recorders: HashMap::new(),
                 #[cfg(feature = "exactly-once")]
                 io_resolutions: HashMap::new(),
@@ -1308,7 +1319,7 @@ impl ExportRegistry {
                 #[cfg(feature = "at-least-once")]
                 durable_store: None,
             })),
-            #[cfg(feature = "at-least-once")]
+            #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
             pending_io_completions_changed: Arc::new(Notify::new()),
             #[cfg(feature = "at-least-once")]
             durable_io_lock: Arc::new(AsyncMutex::new(())),
@@ -1334,6 +1345,7 @@ impl ExportRegistry {
         })?;
 
         let (durable_data, next_data_id, reserved_until) = load_durable_exports(&directory).await?;
+        #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
         let pending_io_completions = load_io_completion_journal(&directory).await?;
         let registry = Self {
             node_id,
@@ -1343,9 +1355,14 @@ impl ExportRegistry {
                 next_transient_data_id: 0,
                 transient_data: BTreeMap::new(),
                 durable_data,
+                #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
                 pending_durable_exports: BTreeMap::new(),
+                #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
                 pending_io_completions,
-                #[cfg(feature = "timestamp")]
+                #[cfg(all(
+                    any(feature = "checkpointed-at-least-once", feature = "exactly-once"),
+                    feature = "timestamp"
+                ))]
                 pending_io_completion_recorders: HashMap::new(),
                 #[cfg(feature = "exactly-once")]
                 io_resolutions: HashMap::new(),
@@ -1365,11 +1382,13 @@ impl ExportRegistry {
                     reserved_until,
                 }),
             })),
+            #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
             pending_io_completions_changed: Arc::new(Notify::new()),
             durable_io_lock: Arc::new(AsyncMutex::new(())),
             #[cfg(feature = "exactly-once")]
             io_replay_complete: Arc::new(watch::Sender::new(true)),
         };
+        #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
         registry.resume_io_completion_cleanup().await;
         Ok(registry)
     }
@@ -2088,7 +2107,7 @@ impl ExportRegistry {
 
     // Claim consecutive data ids under the mutex. files are written later without the lock
     // export registry items are only written once and then only read, or deleted
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     async fn reserve_durable_export_batch(
         &self,
         _run_id: dandelion_commons::RunId,
@@ -2158,7 +2177,7 @@ impl ExportRegistry {
     }
 
     /// Drop a reservation after a failed persist; allocated ids are not reused in this process.
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     fn discard_durable_export_batch(&self, batch_id: u64) {
         self.inner
             .lock()
@@ -2168,13 +2187,13 @@ impl ExportRegistry {
     }
 
     /// Drop a reservation after the batch is fully published or acknowledged.
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     fn finish_durable_export_batch(&self, batch_id: u64) {
         self.discard_durable_export_batch(batch_id);
     }
 
     /// Install already-written files into `durable_data` so they can be served over `/data/`.
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     fn commit_durable_export_batch(
         &self,
         batch_id: u64,
@@ -2224,7 +2243,7 @@ impl ExportRegistry {
     }
 
     /// Persist all outputs of one logical I/O without holding the registry lock during file I/O.
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     async fn insert_durable_outputs_async(
         &self,
         run_id: dandelion_commons::RunId,
@@ -2244,7 +2263,7 @@ impl ExportRegistry {
         self.insert_outputs_async(run_id, outputs, recorder).await
     }
 
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     async fn insert_outputs_async(
         &self,
         run_id: dandelion_commons::RunId,
@@ -2322,7 +2341,7 @@ impl ExportRegistry {
 
     /// Records a completion so delivery can be retried after a worker or connection failure.
     /// Returns `true` when a new logical completion was appended and `false` for a duplicate.
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     pub async fn append_io_completion_record(
         &self,
         record: &IoCompletionRecord,
@@ -2414,7 +2433,7 @@ impl ExportRegistry {
         (guard, self.pending_io_completion_records())
     }
 
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     pub fn pending_io_completion_records(&self) -> Vec<IoCompletionRecord> {
         self.inner
             .lock()
@@ -2426,7 +2445,10 @@ impl ExportRegistry {
             .collect()
     }
 
-    #[cfg(all(feature = "at-least-once", feature = "timestamp"))]
+    #[cfg(all(
+        any(feature = "checkpointed-at-least-once", feature = "exactly-once"),
+        feature = "timestamp"
+    ))]
     pub fn pending_io_completion_recorder(
         &self,
         completion_key: &IoRequestId,
@@ -2440,13 +2462,13 @@ impl ExportRegistry {
             .cloned()
     }
 
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     pub async fn wait_for_pending_io_completions(&self) {
         self.pending_io_completions_changed.notified().await;
     }
 
     /// Removes the journal entry while preserving the outputs accepted by the owner.
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     pub async fn acknowledge_io_completion(
         &self,
         completion_key: &IoRequestId,
@@ -2456,7 +2478,7 @@ impl ExportRegistry {
             .await
     }
 
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     pub async fn apply_io_completion_ack(
         &self,
         completion_key: &IoRequestId,
@@ -2473,7 +2495,7 @@ impl ExportRegistry {
         .await
     }
 
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     async fn apply_io_completion_ack_inner(
         &self,
         completion_key: &IoRequestId,
@@ -2536,7 +2558,7 @@ impl ExportRegistry {
     }
 
     /// Called with the durable I/O lock held.
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     async fn replace_io_completion_journal(
         &self,
         path: &Path,
@@ -2558,7 +2580,7 @@ impl ExportRegistry {
         Ok(())
     }
 
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     async fn resume_io_completion_cleanup(&self) {
         let discarded = self
             .inner
@@ -3161,7 +3183,7 @@ impl RemoteDataClient for HttpRemoteDataClient {
         })
     }
 
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     fn publish_io_completion(
         &self,
         completion: IoCoordinationCompletion,
@@ -3963,7 +3985,10 @@ pub async fn service_loop(port: u16, export_registry: ExportRegistry) {
     }
 }
 
-#[cfg(all(test, feature = "at-least-once"))]
+#[cfg(all(
+    test,
+    any(feature = "checkpointed-at-least-once", feature = "exactly-once")
+))]
 mod checkpoint_tests {
     use super::*;
     use dandelion_commons::RunId;

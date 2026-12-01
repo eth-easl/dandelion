@@ -55,7 +55,7 @@ async fn resolve(
 }
 
 fn recoverable_when_enabled(data: ItemData) -> ItemData {
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     {
         let ItemData::IoData(request) = data else {
             unreachable!()
@@ -74,7 +74,7 @@ fn recoverable_when_enabled(data: ItemData) -> ItemData {
             request,
         })
     }
-    #[cfg(not(feature = "at-least-once"))]
+    #[cfg(not(any(feature = "checkpointed-at-least-once", feature = "exactly-once")))]
     data
 }
 
@@ -147,7 +147,7 @@ impl RemoteDataClient for GatedRemoteClient {
         Box::pin(async { unreachable!("not used by ordinary resolution") })
     }
 
-    #[cfg(feature = "at-least-once")]
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     fn publish_io_completion(
         &self,
         _completion: IoCoordinationCompletion,
