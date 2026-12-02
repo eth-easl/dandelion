@@ -47,7 +47,7 @@ use prost::Message;
     all(feature = "checkpointed-at-least-once", feature = "timestamp")
 ))]
 use std::collections::HashMap;
-#[cfg(feature = "exactly-once")]
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 use std::collections::HashSet;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -815,6 +815,83 @@ fn sync_directory_blocking(directory: &Path) -> DandelionResult<()> {
         })
 }
 
+#[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+enum BackgroundCheckpointSync {
+    File {
+        file: std::fs::File,
+        path: PathBuf,
+    },
+    Dir(PathBuf),
+}
+
+#[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+const BACKGROUND_CHECKPOINT_SYNC_WORKERS: usize = 4;
+
+#[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+const BACKGROUND_CHECKPOINT_SYNC_QUEUE_CAPACITY: usize = 32;
+
+#[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+const BACKGROUND_CHECKPOINT_SYNC_MAX_BATCH: usize = 8;
+
+#[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+fn background_checkpoint_sync_sender(
+) -> &'static std::sync::mpsc::SyncSender<BackgroundCheckpointSync> {
+    static SENDER: OnceLock<std::sync::mpsc::SyncSender<BackgroundCheckpointSync>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<BackgroundCheckpointSync>(
+            BACKGROUND_CHECKPOINT_SYNC_QUEUE_CAPACITY,
+        );
+        let receiver = Arc::new(Mutex::new(receiver));
+        for worker_idx in 0..BACKGROUND_CHECKPOINT_SYNC_WORKERS {
+            let receiver = receiver.clone();
+            std::thread::Builder::new()
+                .name(format!("dandelion-ckpt-sync-{worker_idx}"))
+                .spawn(move || loop {
+                    let batch = {
+                        let guard = receiver.lock().unwrap();
+                        let Ok(first) = guard.recv() else {
+                            break;
+                        };
+                        let mut batch = vec![first];
+                        while batch.len() < BACKGROUND_CHECKPOINT_SYNC_MAX_BATCH {
+                            match guard.try_recv() {
+                                Ok(next) => batch.push(next),
+                                Err(_) => break,
+                            }
+                        }
+                        batch
+                    };
+                    let mut dirs = HashSet::new();
+                    for item in batch {
+                        match item {
+                            BackgroundCheckpointSync::File { file, path } => {
+                                if let Err(err) = file.sync_all() {
+                                    warn!(
+                                        "Background checkpoint sync failed for {}: {}",
+                                        path.display(),
+                                        err
+                                    );
+                                } else if let Some(parent) = path.parent() {
+                                    dirs.insert(parent.to_path_buf());
+                                }
+                            }
+                            BackgroundCheckpointSync::Dir(dir) => {
+                                dirs.insert(dir);
+                            }
+                        }
+                    }
+                    for dir in dirs {
+                        if let Err(error) = sync_directory_blocking(&dir) {
+                            warn!("Background checkpoint directory sync failed: {}", error);
+                        }
+                    }
+                })
+                .expect("Failed to spawn background checkpoint sync thread");
+        }
+        sender
+    })
+}
+
 #[cfg(feature = "at-least-once")]
 fn write_atomic_file_blocking(path: &Path, contents: &[u8], sync: bool) -> DandelionResult<()> {
     let temporary_path = path.with_extension(format!(
@@ -862,21 +939,9 @@ fn write_atomic_file_blocking(path: &Path, contents: &[u8], sync: bool) -> Dande
     if !sync {
         // Retain this inode even if a later journal write replaces its path.
         // Publication waits for the write and rename, but not for disk sync.
-        let path = path.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            let result = file
-                .sync_all()
-                .map_err(|err| {
-                    export_registry_error(format!(
-                        "Failed to sync checkpoint {}: {}",
-                        path.display(),
-                        err
-                    ))
-                })
-                .and_then(|()| sync_directory_blocking(path.parent().unwrap()));
-            if let Err(error) = result {
-                warn!("Background checkpoint sync failed: {}", error);
-            }
+        let _ = background_checkpoint_sync_sender().send(BackgroundCheckpointSync::File {
+            file,
+            path: path.to_path_buf(),
         });
     }
     Ok(())
@@ -918,12 +983,8 @@ async fn sync_checkpoint_directory(directory: &Path) -> DandelionResult<()> {
 async fn sync_checkpoint_directory(_directory: &Path) -> DandelionResult<()> {
     #[cfg(feature = "checkpointed-at-least-once")]
     {
-        let directory = _directory.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            if let Err(error) = sync_directory_blocking(&directory) {
-                warn!("Background checkpoint directory sync failed: {}", error);
-            }
-        });
+        let _ = background_checkpoint_sync_sender()
+            .send(BackgroundCheckpointSync::Dir(_directory.to_path_buf()));
     }
     Ok(())
 }
@@ -2462,6 +2523,22 @@ impl ExportRegistry {
             .cloned()
     }
 
+    #[cfg(all(
+        any(feature = "checkpointed-at-least-once", feature = "exactly-once"),
+        feature = "timestamp"
+    ))]
+    pub fn take_pending_io_completion_recorder(
+        &self,
+        completion_key: &IoRequestId,
+        claim_id: Option<IoClaimId>,
+    ) -> Option<dandelion_commons::records::Recorder> {
+        self.inner
+            .lock()
+            .unwrap()
+            .pending_io_completion_recorders
+            .remove(&(completion_key.clone(), claim_id))
+    }
+
     #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
     pub async fn wait_for_pending_io_completions(&self) {
         self.pending_io_completions_changed.notified().await;
@@ -2485,76 +2562,116 @@ impl ExportRegistry {
         claim_id: Option<IoClaimId>,
         disposition: IoCompletionDisposition,
     ) -> DandelionResult<bool> {
-        let registry = self.clone();
-        let completion_key = completion_key.clone();
-        run_io_commit_task(async move {
-            registry
-                .apply_io_completion_ack_inner(&completion_key, claim_id, disposition)
-                .await
-        })
-        .await
+        let applied = self
+            .apply_io_completion_acks(vec![(completion_key.clone(), claim_id, disposition)])
+            .await?;
+        Ok(applied > 0)
     }
 
     #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
-    async fn apply_io_completion_ack_inner(
+    pub async fn apply_io_completion_acks(
         &self,
-        completion_key: &IoRequestId,
-        claim_id: Option<IoClaimId>,
-        disposition: IoCompletionDisposition,
-    ) -> DandelionResult<bool> {
+        acks: Vec<(IoRequestId, Option<IoClaimId>, IoCompletionDisposition)>,
+    ) -> DandelionResult<usize> {
+        if acks.is_empty() {
+            return Ok(0);
+        }
+        let registry = self.clone();
+        run_io_commit_task(async move { registry.apply_io_completion_acks_inner(acks).await })
+            .await
+    }
+
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
+    async fn apply_io_completion_acks_inner(
+        &self,
+        acks: Vec<(IoRequestId, Option<IoClaimId>, IoCompletionDisposition)>,
+    ) -> DandelionResult<usize> {
         let _io_guard = self.durable_io_lock.lock().await;
-        let (journal_path, mut entries, index) = {
+        let (journal_path, mut entries) = {
             let inner = self.inner.lock().unwrap();
-            let Some(index) = inner.pending_io_completions.iter().position(|entry| {
-                entry.record.claim_id == claim_id && entry.record.id == *completion_key
-            }) else {
-                return Ok(false);
-            };
+            if inner.pending_io_completions.is_empty() {
+                return Ok(0);
+            }
             let store = inner.durable_store.as_ref().ok_or_else(|| {
                 export_registry_error("Cannot acknowledge an IO completion without durable storage")
             })?;
             (
                 store.directory.join(IO_COMPLETION_JOURNAL_FILE),
                 inner.pending_io_completions.clone(),
-                index,
             )
         };
 
-        if !entries[index].discarded && disposition == IoCompletionDisposition::Delete {
-            entries[index].discarded = true;
-            // A crash after this write leaves an entry for cleanup, never one for replay.
+        let mut matched_indices = Vec::new();
+        let mut matched_set = HashSet::new();
+        let mut needs_durable_discard_mark = false;
+        for (completion_key, claim_id, disposition) in &acks {
+            if let Some(index) = entries.iter().position(|entry| {
+                entry.record.claim_id == *claim_id && entry.record.id == *completion_key
+            }) {
+                if !entries[index].discarded && *disposition == IoCompletionDisposition::Delete {
+                    entries[index].discarded = true;
+                    needs_durable_discard_mark = true;
+                }
+                if matched_set.insert(index) {
+                    matched_indices.push(index);
+                }
+            }
+        }
+        if matched_indices.is_empty() {
+            return Ok(0);
+        }
+
+        if needs_durable_discard_mark {
+            // A crash after this write leaves entries for cleanup, never ones for replay.
             self.replace_io_completion_journal(&journal_path, entries.clone(), true)
                 .await?;
         }
-        let entry = entries.remove(index);
-        let discarded = entry.discarded;
-        if discarded {
-            for item in entry
-                .record
-                .outputs
-                .into_iter()
-                .flat_map(|output| output.items)
-            {
-                let IoCompletionData::Remote { node_id, data_id, .. } = item.location;
-                if node_id == self.node_id {
-                    self.delete_durable_exported_data_locked(data_id).await?;
+
+        // Remove matched entries from highest index down so indices stay valid.
+        matched_indices.sort_unstable_by(|a, b| b.cmp(a));
+        let mut removed_entries = Vec::with_capacity(matched_indices.len());
+        for index in matched_indices {
+            removed_entries.push(entries.remove(index));
+        }
+
+        let mut deleted_any = false;
+        for entry in &removed_entries {
+            if entry.discarded {
+                for item in entry
+                    .record
+                    .outputs
+                    .iter()
+                    .flat_map(|output| output.items.iter())
+                {
+                    let IoCompletionData::Remote {
+                        node_id, data_id, ..
+                    } = item.location;
+                    if node_id == self.node_id {
+                        self.delete_durable_exported_data_locked(data_id).await?;
+                        deleted_any = true;
+                    }
                 }
             }
-            if !SYNC_CHECKPOINT_FILES {
-                let directory = journal_path.parent().unwrap().to_path_buf();
-                run_blocking_file_io(move || sync_directory_blocking(&directory)).await?;
-            }
         }
+        if deleted_any && !SYNC_CHECKPOINT_FILES {
+            let directory = journal_path.parent().unwrap().to_path_buf();
+            run_blocking_file_io(move || sync_directory_blocking(&directory)).await?;
+        }
+
         // A lost removal only causes a redelivery, so the directory needs no sync.
         self.replace_io_completion_journal(&journal_path, entries, false)
             .await?;
+
         #[cfg(feature = "timestamp")]
-        self.inner
-            .lock()
-            .unwrap()
-            .pending_io_completion_recorders
-            .remove(&(completion_key.clone(), claim_id));
-        Ok(true)
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for entry in &removed_entries {
+                inner
+                    .pending_io_completion_recorders
+                    .remove(&(entry.record.id.clone(), entry.record.claim_id));
+            }
+        }
+        Ok(removed_entries.len())
     }
 
     /// Called with the durable I/O lock held.

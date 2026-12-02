@@ -311,6 +311,90 @@ async fn remote_queue_server_logic(
     let mut max_debt_id = 0;
     let mut remote_graceful_shutdown = false;
 
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
+    enum OwnerIoEvent {
+        Completion(IoCompletionDelivery),
+        #[cfg(feature = "exactly-once")]
+        ReplayComplete,
+    }
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
+    let io_completion_worker = tokio::runtime::Handle::try_current().ok().map(|handle| {
+        let (tx, mut rx) = mpsc::unbounded_channel::<OwnerIoEvent>();
+        let (disconnected_tx, mut disconnected_rx) = watch::channel(false);
+        #[cfg(feature = "exactly-once")]
+        let export_registry = export_registry.clone();
+        let message_sender = message_sender.clone();
+        let task = handle.spawn(async move {
+            let mut sender_closed = false;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    #[cfg(feature = "exactly-once")]
+                    OwnerIoEvent::ReplayComplete => {
+                        export_registry.complete_io_replay(node_id, io_session);
+                    }
+                    OwnerIoEvent::Completion(delivery) => {
+                        let record = match parse_io_completion_line(&delivery.journal_line) {
+                            Ok(Some(record)) => record,
+                            Ok(None) => {
+                                error!("Worker sent a non-completion journal record");
+                                continue;
+                            }
+                            Err(err) => {
+                                error!("Worker sent an invalid IO completion: {}", err);
+                                continue;
+                            }
+                        };
+                        #[cfg(feature = "exactly-once")]
+                        let disposition = match export_registry
+                            .accept_io_completion_delivery(&record)
+                            .await
+                        {
+                            Ok(disposition) => disposition,
+                            Err(err) => {
+                                error!("Worker sent an invalid IO completion: {}", err);
+                                continue;
+                            }
+                        };
+                        #[cfg(not(feature = "exactly-once"))]
+                        let disposition = match machine_interface::function_driver::system_driver::recovery_log::accept_delivered_io_completion_record(&record).await {
+                            Ok(disposition) => disposition,
+                            Err(err) => crate::data::stop_on_storage_failure(
+                                "Failed to log a worker IO completion",
+                                &err,
+                            ),
+                        };
+                        if sender_closed || *disconnected_rx.borrow() {
+                            sender_closed = true;
+                            continue;
+                        }
+                        let (completion_key, claim_id) = (record.id, record.claim_id);
+                        let ack = queue_message::QueueMessage::IoCompletionAck(
+                            IoCompletionAcknowledgement {
+                                run_id: completion_key.run_id.to_string(),
+                                io_path: crate::util::io_path_dtop(&completion_key.io_path),
+                                request_item_index: completion_key.request_item_index as u64,
+                                claim_id: claim_id.map(Into::into),
+                                delete_outputs: disposition == IoCompletionDisposition::Delete,
+                            },
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = disconnected_rx.changed() => {
+                                sender_closed = true;
+                            }
+                            send_res = message_sender.send(ack) => {
+                                if send_res.is_err() {
+                                    sender_closed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        (tx, disconnected_tx, task)
+    });
+
     // are ready, wait for the remote to ask for work or return completed tasks
     while let Some(queue_option) = message_receiver.recv().await {
         match queue_option {
@@ -572,7 +656,13 @@ async fn remote_queue_server_logic(
                     }
                     remote_message::RemoteMessage::IoReplayComplete(_) => {
                         #[cfg(feature = "exactly-once")]
-                        export_registry.complete_io_replay(node_id, io_session);
+                        if let Some((tx, _, _)) = &io_completion_worker {
+                            if tx.send(OwnerIoEvent::ReplayComplete).is_err() {
+                                break;
+                            }
+                        } else {
+                            export_registry.complete_io_replay(node_id, io_session);
+                        }
                     }
                     remote_message::RemoteMessage::IoCompletion(delivery) => {
                         #[cfg(not(any(feature = "checkpointed-at-least-once", feature = "exactly-once")))]
@@ -584,53 +674,62 @@ async fn remote_queue_server_logic(
                         #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
                         {
                             debug_assert!(data_option.is_none());
-                            let record = match parse_io_completion_line(&delivery.journal_line) {
-                                Ok(Some(record)) => record,
-                                Ok(None) => {
-                                    error!("Worker sent a non-completion journal record");
-                                    continue;
+                            if let Some((tx, _, _)) = &io_completion_worker {
+                                if tx.send(OwnerIoEvent::Completion(delivery)).is_err() {
+                                    break;
                                 }
-                                Err(err) => {
-                                    error!("Worker sent an invalid IO completion: {}", err);
-                                    continue;
+                            } else {
+                                let record = match parse_io_completion_line(&delivery.journal_line)
+                                {
+                                    Ok(Some(record)) => record,
+                                    Ok(None) => {
+                                        error!("Worker sent a non-completion journal record");
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        error!("Worker sent an invalid IO completion: {}", err);
+                                        continue;
+                                    }
+                                };
+                                #[cfg(feature = "exactly-once")]
+                                let disposition = match export_registry
+                                    .accept_io_completion_delivery(&record)
+                                    .await
+                                {
+                                    Ok(disposition) => disposition,
+                                    Err(err) => {
+                                        error!("Worker sent an invalid IO completion: {}", err);
+                                        continue;
+                                    }
+                                };
+                                #[cfg(not(feature = "exactly-once"))]
+                                let disposition = match machine_interface::function_driver::system_driver::recovery_log::accept_delivered_io_completion_record(&record).await {
+                                    Ok(disposition) => disposition,
+                                    Err(err) => crate::data::stop_on_storage_failure(
+                                        "Failed to log a worker IO completion",
+                                        &err,
+                                    ),
+                                };
+                                let (completion_key, claim_id) = (record.id, record.claim_id);
+                                if message_sender
+                                    .send(queue_message::QueueMessage::IoCompletionAck(
+                                        IoCompletionAcknowledgement {
+                                            run_id: completion_key.run_id.to_string(),
+                                            io_path: crate::util::io_path_dtop(
+                                                &completion_key.io_path,
+                                            ),
+                                            request_item_index: completion_key.request_item_index
+                                                as u64,
+                                            claim_id: claim_id.map(Into::into),
+                                            delete_outputs: disposition
+                                                == IoCompletionDisposition::Delete,
+                                        },
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
                                 }
-                            };
-                            #[cfg(feature = "exactly-once")]
-                            let disposition = match export_registry
-                                .accept_io_completion_delivery(&record)
-                                .await
-                            {
-                                Ok(disposition) => disposition,
-                                Err(err) => {
-                                    error!("Worker sent an invalid IO completion: {}", err);
-                                    continue;
-                                }
-                            };
-                            #[cfg(not(feature = "exactly-once"))]
-                            let disposition = match machine_interface::function_driver::system_driver::recovery_log::accept_delivered_io_completion_record(&record).await {
-                                Ok(disposition) => disposition,
-                                Err(err) => crate::data::stop_on_storage_failure(
-                                    "Failed to log a worker IO completion",
-                                    &err,
-                                ),
-                            };
-                            let (completion_key, claim_id) = (record.id, record.claim_id);
-                            if message_sender
-                                .send(queue_message::QueueMessage::IoCompletionAck(
-                                    IoCompletionAcknowledgement {
-                                        run_id: completion_key.run_id.to_string(),
-                                        io_path: crate::util::io_path_dtop(&completion_key.io_path),
-                                        request_item_index: completion_key.request_item_index
-                                            as u64,
-                                        claim_id: claim_id.map(Into::into),
-                                        delete_outputs: disposition
-                                            == IoCompletionDisposition::Delete,
-                                    },
-                                ))
-                                .await
-                                .is_err()
-                            {
-                                break;
                             }
                         }
                     }
@@ -796,6 +895,15 @@ async fn remote_queue_server_logic(
     ) in debt_map
     {
         queue.reenqueue(work, debt, composition_id);
+    }
+
+    // Drain any queued IO completions and replay markers before the caller marks the session
+    // disconnected, so an already-received IoReplayComplete is never dropped on disconnect.
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
+    if let Some((tx, disconnected_tx, task)) = io_completion_worker {
+        drop(tx);
+        let _ = disconnected_tx.send(true);
+        let _ = task.await;
     }
 }
 
@@ -1429,6 +1537,54 @@ async fn remote_queue_client_logic(
     // clean up its exports. Entries are removed on cancellation or invocation-id reuse.
     let mut completed_remote_invocation_exports = BTreeMap::<u32, Vec<u64>>::new();
 
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
+    let io_ack_worker = tokio::runtime::Handle::try_current().ok().map(|handle| {
+        type IoAckEntry = (
+            IoRequestId,
+            Option<machine_interface::composition::IoClaimId>,
+            IoCompletionDisposition,
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel::<IoAckEntry>();
+        let export_registry = export_registry.clone();
+        let task = handle.spawn(async move {
+            while let Some(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(next) = rx.try_recv() {
+                    batch.push(next);
+                }
+                #[cfg(feature = "timestamp")]
+                let mut recorders = batch
+                    .iter()
+                    .map(|(completion_key, claim_id, _)| {
+                        let mut recorder = export_registry
+                            .take_pending_io_completion_recorder(completion_key, *claim_id);
+                        if let Some(recorder) = recorder.as_mut() {
+                            recorder.record(
+                                dandelion_commons::records::RecordPoint::IoResolvedDeliveryEnd,
+                            );
+                            recorder.record(
+                                dandelion_commons::records::RecordPoint::IoAcknowledgementStart,
+                            );
+                        }
+                        recorder
+                    })
+                    .collect::<Vec<_>>();
+                if let Err(err) = export_registry.apply_io_completion_acks(batch).await {
+                    crate::data::stop_on_storage_failure(
+                        "Failed to acknowledge delivered IO completions",
+                        &err,
+                    );
+                }
+                #[cfg(feature = "timestamp")]
+                for recorder in recorders.iter_mut().flatten() {
+                    recorder.record(dandelion_commons::records::RecordPoint::IoAcknowledgementEnd);
+                    log::debug!("completed delivered I/O checkpoint: {}", recorder);
+                }
+            }
+        });
+        (tx, task)
+    });
+
     while let Some(current_future) = receiver.recv().await {
         match current_future {
             PollingOption::Message(Ok(message), data_option) => {
@@ -1511,19 +1667,11 @@ async fn remote_queue_client_logic(
                             } else {
                                 IoCompletionDisposition::Retain
                             };
-                            #[cfg(feature = "timestamp")]
-                            let mut completion_recorder = export_registry
-                                .pending_io_completion_recorder(&completion_key, claim_id);
-                            #[cfg(feature = "timestamp")]
-                            if let Some(recorder) = completion_recorder.as_mut() {
-                                recorder.record(
-                                    dandelion_commons::records::RecordPoint::IoResolvedDeliveryEnd,
-                                );
-                                recorder.record(
-                                    dandelion_commons::records::RecordPoint::IoAcknowledgementStart,
-                                );
-                            }
-                            if let Err(err) = export_registry
+                            if let Some((tx, _)) = &io_ack_worker {
+                                if tx.send((completion_key, claim_id, disposition)).is_err() {
+                                    break;
+                                }
+                            } else if let Err(err) = export_registry
                                 .apply_io_completion_ack(&completion_key, claim_id, disposition)
                                 .await
                             {
@@ -1531,13 +1679,6 @@ async fn remote_queue_client_logic(
                                     "Failed to acknowledge a delivered IO completion",
                                     &err,
                                 );
-                            }
-                            #[cfg(feature = "timestamp")]
-                            if let Some(recorder) = completion_recorder.as_mut() {
-                                recorder.record(
-                                    dandelion_commons::records::RecordPoint::IoAcknowledgementEnd,
-                                );
-                                log::debug!("completed delivered I/O checkpoint: {}", recorder);
                             }
                         }
                     }
@@ -1786,6 +1927,14 @@ async fn remote_queue_client_logic(
             invocation_request_in_flight = true;
         }
     }
+    // Drain any queued IO completion acknowledgements before returning so a reconnect cannot
+    // overlap with an older ACK task.
+    #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
+    if let Some((tx, task)) = io_ack_worker {
+        drop(tx);
+        let _ = task.await;
+    }
+
     // Reaching here means the connection was lost; the caller will attempt to reconnect.
     trace!("remote_queue_client_logic exited, connection to remote was lost");
     shutdown
