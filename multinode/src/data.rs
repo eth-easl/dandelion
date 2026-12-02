@@ -816,69 +816,104 @@ fn sync_directory_blocking(directory: &Path) -> DandelionResult<()> {
 }
 
 #[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
-enum BackgroundCheckpointSync {
-    File {
-        file: std::fs::File,
-        path: PathBuf,
-    },
-    Dir(PathBuf),
-}
-
-#[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
 const BACKGROUND_CHECKPOINT_SYNC_WORKERS: usize = 4;
 
 #[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
-const BACKGROUND_CHECKPOINT_SYNC_QUEUE_CAPACITY: usize = 32;
+const BACKGROUND_CHECKPOINT_SYNC_MAX_OPEN_FILES: usize = 32;
 
 #[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
 const BACKGROUND_CHECKPOINT_SYNC_MAX_BATCH: usize = 8;
 
 #[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
-fn background_checkpoint_sync_sender(
-) -> &'static std::sync::mpsc::SyncSender<BackgroundCheckpointSync> {
-    static SENDER: OnceLock<std::sync::mpsc::SyncSender<BackgroundCheckpointSync>> = OnceLock::new();
-    SENDER.get_or_init(|| {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<BackgroundCheckpointSync>(
-            BACKGROUND_CHECKPOINT_SYNC_QUEUE_CAPACITY,
-        );
-        let receiver = Arc::new(Mutex::new(receiver));
+struct BackgroundCheckpointSyncState {
+    files: VecDeque<(std::fs::File, PathBuf, tokio::sync::OwnedSemaphorePermit)>,
+    dirs: HashSet<PathBuf>,
+}
+
+#[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+struct BackgroundCheckpointSyncer {
+    state: Mutex<BackgroundCheckpointSyncState>,
+    work_available: std::sync::Condvar,
+    file_slots: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+impl BackgroundCheckpointSyncer {
+    async fn acquire_file_slot(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.file_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("Background checkpoint sync semaphore closed")
+    }
+
+    fn enqueue_file(
+        &self,
+        file: std::fs::File,
+        path: PathBuf,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        state.files.push_back((file, path, permit));
+        self.work_available.notify_one();
+    }
+
+    fn enqueue_dir(&self, dir: PathBuf) {
+        let mut state = self.state.lock().unwrap();
+        state.dirs.insert(dir);
+        self.work_available.notify_one();
+    }
+}
+
+#[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+fn background_checkpoint_syncer() -> &'static BackgroundCheckpointSyncer {
+    static SYNCER: OnceLock<BackgroundCheckpointSyncer> = OnceLock::new();
+    let syncer = SYNCER.get_or_init(|| BackgroundCheckpointSyncer {
+        state: Mutex::new(BackgroundCheckpointSyncState {
+            files: VecDeque::new(),
+            dirs: HashSet::new(),
+        }),
+        work_available: std::sync::Condvar::new(),
+        file_slots: Arc::new(tokio::sync::Semaphore::new(
+            BACKGROUND_CHECKPOINT_SYNC_MAX_OPEN_FILES,
+        )),
+    });
+    static WORKERS_STARTED: OnceLock<()> = OnceLock::new();
+    WORKERS_STARTED.get_or_init(|| {
         for worker_idx in 0..BACKGROUND_CHECKPOINT_SYNC_WORKERS {
-            let receiver = receiver.clone();
             std::thread::Builder::new()
                 .name(format!("dandelion-ckpt-sync-{worker_idx}"))
                 .spawn(move || loop {
-                    let batch = {
-                        let guard = receiver.lock().unwrap();
-                        let Ok(first) = guard.recv() else {
-                            break;
-                        };
-                        let mut batch = vec![first];
-                        while batch.len() < BACKGROUND_CHECKPOINT_SYNC_MAX_BATCH {
-                            match guard.try_recv() {
-                                Ok(next) => batch.push(next),
-                                Err(_) => break,
+                    let (files, mut dirs) = {
+                        let mut state = syncer.state.lock().unwrap();
+                        while state.files.is_empty() && state.dirs.is_empty() {
+                            state = syncer.work_available.wait(state).unwrap();
+                        }
+                        let mut files = Vec::with_capacity(
+                            state.files.len().min(BACKGROUND_CHECKPOINT_SYNC_MAX_BATCH),
+                        );
+                        while files.len() < BACKGROUND_CHECKPOINT_SYNC_MAX_BATCH {
+                            if let Some(entry) = state.files.pop_front() {
+                                files.push(entry);
+                            } else {
+                                break;
                             }
                         }
-                        batch
+                        let dirs = std::mem::take(&mut state.dirs);
+                        (files, dirs)
                     };
-                    let mut dirs = HashSet::new();
-                    for item in batch {
-                        match item {
-                            BackgroundCheckpointSync::File { file, path } => {
-                                if let Err(err) = file.sync_all() {
-                                    warn!(
-                                        "Background checkpoint sync failed for {}: {}",
-                                        path.display(),
-                                        err
-                                    );
-                                } else if let Some(parent) = path.parent() {
-                                    dirs.insert(parent.to_path_buf());
-                                }
-                            }
-                            BackgroundCheckpointSync::Dir(dir) => {
-                                dirs.insert(dir);
-                            }
+                    for (file, path, permit) in files {
+                        if let Err(err) = file.sync_all() {
+                            warn!(
+                                "Background checkpoint sync failed for {}: {}",
+                                path.display(),
+                                err
+                            );
+                        } else if let Some(parent) = path.parent() {
+                            dirs.insert(parent.to_path_buf());
                         }
+                        drop(file);
+                        drop(permit);
                     }
                     for dir in dirs {
                         if let Err(error) = sync_directory_blocking(&dir) {
@@ -888,12 +923,18 @@ fn background_checkpoint_sync_sender(
                 })
                 .expect("Failed to spawn background checkpoint sync thread");
         }
-        sender
-    })
+    });
+    syncer
 }
 
 #[cfg(feature = "at-least-once")]
-fn write_atomic_file_blocking(path: &Path, contents: &[u8], sync: bool) -> DandelionResult<()> {
+fn write_atomic_file_blocking(
+    path: &Path,
+    contents: &[u8],
+    sync: bool,
+    #[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+    sync_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> DandelionResult<()> {
     let temporary_path = path.with_extension(format!(
         "{}.tmp",
         path.extension()
@@ -936,13 +977,10 @@ fn write_atomic_file_blocking(path: &Path, contents: &[u8], sync: bool) -> Dande
         ))
     })?;
     #[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
-    if !sync {
+    if let Some(permit) = sync_permit {
         // Retain this inode even if a later journal write replaces its path.
         // Publication waits for the write and rename, but not for disk sync.
-        let _ = background_checkpoint_sync_sender().send(BackgroundCheckpointSync::File {
-            file,
-            path: path.to_path_buf(),
-        });
+        background_checkpoint_syncer().enqueue_file(file, path.to_path_buf(), permit);
     }
     Ok(())
 }
@@ -959,9 +997,21 @@ async fn write_durable_atomic_file(
     sync_file: bool,
     sync_directory: bool,
 ) -> DandelionResult<Vec<u8>> {
+    #[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+    let sync_permit = if !sync_file {
+        Some(background_checkpoint_syncer().acquire_file_slot().await)
+    } else {
+        None
+    };
     let path = path.to_path_buf();
     run_blocking_file_io(move || {
-        write_atomic_file_blocking(&path, &contents, sync_file)?;
+        write_atomic_file_blocking(
+            &path,
+            &contents,
+            sync_file,
+            #[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+            sync_permit,
+        )?;
         if sync_directory {
             sync_directory_blocking(
                 path.parent()
@@ -983,8 +1033,7 @@ async fn sync_checkpoint_directory(directory: &Path) -> DandelionResult<()> {
 async fn sync_checkpoint_directory(_directory: &Path) -> DandelionResult<()> {
     #[cfg(feature = "checkpointed-at-least-once")]
     {
-        let _ = background_checkpoint_sync_sender()
-            .send(BackgroundCheckpointSync::Dir(_directory.to_path_buf()));
+        background_checkpoint_syncer().enqueue_dir(_directory.to_path_buf());
     }
     Ok(())
 }
@@ -999,7 +1048,13 @@ async fn persist_durable_data_id_reservation(
     let directory = directory.to_path_buf();
     run_blocking_file_io(move || {
         let path = directory.join(NEXT_DURABLE_DATA_ID_FILE);
-        write_atomic_file_blocking(&path, reserved_until.to_string().as_bytes(), true)?;
+        write_atomic_file_blocking(
+            &path,
+            reserved_until.to_string().as_bytes(),
+            true,
+            #[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+            None,
+        )?;
         sync_directory_blocking(&directory)
     })
     .await
@@ -1251,7 +1306,13 @@ fn write_export_batch_blocking(
 ) -> DandelionResult<()> {
     for output in outputs {
         let path = durable_data_path(directory, output.data_id);
-        write_atomic_file_blocking(&path, &output.bytes, sync)?;
+        write_atomic_file_blocking(
+            &path,
+            &output.bytes,
+            sync,
+            #[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+            None,
+        )?;
     }
     if sync {
         sync_directory_blocking(directory)?;
@@ -1269,12 +1330,47 @@ async fn write_export_batch(
         .iter()
         .map(|output| output.data_id)
         .collect::<Vec<_>>();
-    let task_directory = directory.to_path_buf();
-    let result = run_blocking_file_io(move || {
-        write_export_batch_blocking(&task_directory, &outputs, sync)?;
-        Ok(outputs)
-    })
-    .await;
+    #[cfg(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once")))]
+    let result = if !sync {
+        let mut written = Vec::with_capacity(outputs.len());
+        let mut err = None;
+        for output in outputs {
+            let permit = background_checkpoint_syncer().acquire_file_slot().await;
+            let path = durable_data_path(directory, output.data_id);
+            match run_blocking_file_io(move || {
+                write_atomic_file_blocking(&path, &output.bytes, false, Some(permit))?;
+                Ok(output)
+            })
+            .await
+            {
+                Ok(output) => written.push(output),
+                Err(error) => {
+                    err = Some(error);
+                    break;
+                }
+            }
+        }
+        match err {
+            Some(error) => Err(error),
+            None => Ok(written),
+        }
+    } else {
+        let task_directory = directory.to_path_buf();
+        run_blocking_file_io(move || {
+            write_export_batch_blocking(&task_directory, &outputs, sync)?;
+            Ok(outputs)
+        })
+        .await
+    };
+    #[cfg(not(all(feature = "checkpointed-at-least-once", not(feature = "exactly-once"))))]
+    let result = {
+        let task_directory = directory.to_path_buf();
+        run_blocking_file_io(move || {
+            write_export_batch_blocking(&task_directory, &outputs, sync)?;
+            Ok(outputs)
+        })
+        .await
+    };
     if result.is_err() {
         let _ = cleanup_durable_export_files(directory, &data_ids).await;
     }
@@ -2474,7 +2570,12 @@ impl ExportRegistry {
         // Only update memory after the replacement journal is installed.
         let mut inner = self.inner.lock().unwrap();
         inner.pending_io_completions = pending_io_completions;
-        #[cfg(feature = "timestamp")]
+ 
+        #[cfg(all(
+            feature = "checkpointed-at-least-once",
+            not(feature = "exactly-once"),
+            feature = "timestamp"
+        ))]
         if let Some(recorder) = recorder {
             inner
                 .pending_io_completion_recorders
