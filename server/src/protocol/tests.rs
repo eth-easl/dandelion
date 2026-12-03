@@ -178,6 +178,7 @@ fn test_function_registration_with_binary() {
         ],
         output_sets: vec!["output".into()],
         min_set_bytes: vec![8],
+        meta_function: false,
     };
     let registration =
         RegisterFunction::decode(frame(&encode(&metadata, &[1, 2, 3, 4, 5]))).unwrap();

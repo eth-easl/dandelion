@@ -74,16 +74,32 @@ async fn handle_function_registration(
         output_sets: request_map.output_sets,
         min_set_bytes: request_map.min_set_bytes,
     };
-    dispatcher
-        .insert_function(
+    let insertion = if request_map.meta_function {
+        dispatcher.insert_meta_function(
             request_map.name,
             engine_type,
             request_map.context_size,
             path_string,
             metadata,
         )
-        .expect("Should be able to insert function");
-    Ok(DandelionBody::status("Function registered"))
+    } else {
+        dispatcher.insert_function(
+            request_map.name,
+            engine_type,
+            request_map.context_size,
+            path_string,
+            metadata,
+        )
+    };
+    match insertion {
+        Ok(()) => Ok(DandelionBody::status("Function registered")),
+        Err(insertion_err) => err_dandelion!(DandelionError::RequestError(
+            FrontendError::InternalError(format!(
+                "Failed to insert function into dispatcher: {:?}",
+                insertion_err
+            ),)
+        )),
+    }
 }
 
 async fn handle_composition_registration(

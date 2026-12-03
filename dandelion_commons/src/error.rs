@@ -292,6 +292,14 @@ pub enum FunctionRegistryError {
     BinaryNotFound,
     /// Failed to receive local loading result that was triggered by another function
     LocalLoadingReceive,
+    /// The registration of a metafunction is inconsistent with its input sets
+    InvalidMetaInsert(String),
+    /// The composition returned by the planner of a metafunction cannot be run in its place
+    InvalidPlan(String),
+    /// A metafunction was invoked other than by a metafunction application in a composition
+    InvalidMetaInvocation(String),
+    /// A metafunction application is nested deeper in plans than the platform allows
+    MetaRecursionLimit(String),
 }
 
 impl FunctionRegistryError {
@@ -302,7 +310,11 @@ impl FunctionRegistryError {
             | FunctionRegistryError::TypeConflictInsert(msg)
             | FunctionRegistryError::InvalidSystemInsert(msg)
             | FunctionRegistryError::InvalidUserInsert(msg)
-            | FunctionRegistryError::UnknownFunction(msg) => msg.clone(),
+            | FunctionRegistryError::UnknownFunction(msg)
+            | FunctionRegistryError::InvalidMetaInsert(msg)
+            | FunctionRegistryError::InvalidPlan(msg)
+            | FunctionRegistryError::InvalidMetaInvocation(msg)
+            | FunctionRegistryError::MetaRecursionLimit(msg) => msg.clone(),
             _ => format!("{:?}", self),
         }
     }

@@ -114,6 +114,7 @@ mod composition_stress {
             }],
             output_sets: vec![String::from("Out")],
             min_set_bytes: vec![],
+            meta_function: false,
         };
         let resp = client
             .post("http://localhost:8080/register/function")
