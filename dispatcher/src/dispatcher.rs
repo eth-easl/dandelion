@@ -1,13 +1,16 @@
 use crate::{
-    function_registry::{FunctionRegistry, FunctionType},
+    function_registry::{FunctionInfo, FunctionRegistry, FunctionType},
+    meta_function::{
+        additional_sets, input_metadata_set, output_metadata_set, parse_plan, read_composition,
+    },
     queue::{EngineQueue, WorkQueue},
     resource_pool::ResourcePool,
 };
-use composition::{AnyShardingMode, Composition, CompositionTemplate, Executor};
+use composition::{AnyShardingMode, Composition, CompositionTemplate, Executor, MetaApplication};
 use dandelion_commons::{
     err_dandelion,
     trace::{Recorder, Timestamp},
-    DandelionError, DandelionResult, DispatcherError, FunctionId,
+    DandelionError, DandelionResult, DispatcherError, FunctionId, FunctionRegistryError,
 };
 use futures::{
     future,
@@ -47,6 +50,24 @@ struct CompositionExecutor<'a> {
     children: Vec<Option<Vec<Recorder>>>,
     /// Results of all invocations that are still outstanding.
     awaited: FuturesUnordered<InvocationFuture<'a>>,
+    /// Metafunction context the composition runs in.
+    meta: MetaContext,
+}
+
+/// Tracks how a composition is nested in metafunction plans, to bound their recursion.
+#[derive(Clone, Copy, Debug, Default)]
+struct MetaContext {
+    /// Number of metafunction plans the composition is nested in, 0 for a top-level composition.
+    depth: usize,
+}
+
+impl MetaContext {
+    /// The context of the plan of a metafunction applied in this context.
+    fn nested(self) -> Self {
+        MetaContext {
+            depth: self.depth + 1,
+        }
+    }
 }
 
 impl<'a> CompositionExecutor<'a> {
@@ -76,6 +97,7 @@ impl<'a> Executor for CompositionExecutor<'a> {
         let dispatcher = self.dispatcher;
         let composition_id = self.composition_id;
         let caching = self.caching;
+        let meta = self.meta;
 
         match dispatcher
             .function_registry
@@ -91,6 +113,8 @@ impl<'a> Executor for CompositionExecutor<'a> {
                         dispatcher.any_sharding_mode.clone(),
                         &dispatcher.function_registry,
                     );
+                    // registered compositions do not add depth, but must not reset it either,
+                    // otherwise wrapping a metafunction in one would bypass the limit
                     self.awaited.push(Box::pin(async move {
                         dispatcher
                             .queue_composition(
@@ -99,11 +123,16 @@ impl<'a> Executor for CompositionExecutor<'a> {
                                 input,
                                 caching,
                                 recorder,
+                                meta,
                             )
                             .await
                             .map(|items| (composition_idx, items))
                     }));
                 }
+            }
+            FunctionType::MetaFunction(_) => {
+                self.awaited
+                    .push(Box::pin(future::ready(meta_invocation_error(&function_id))));
             }
             FunctionType::SystemFunction(sys_function) => {
                 for input in inv_input_iter {
@@ -163,6 +192,82 @@ impl<'a> Executor for CompositionExecutor<'a> {
             }
         };
     }
+
+    fn enqueue_meta_invocations<T: IntoIterator<Item = Vec<DataSet>>>(
+        &mut self,
+        function_id: FunctionId,
+        composition_idx: usize,
+        application: Arc<MetaApplication>,
+        inv_input_iter: T,
+    ) {
+        let dispatcher = self.dispatcher;
+        let composition_id = self.composition_id;
+        let caching = self.caching;
+
+        let FunctionType::MetaFunction(planner) = dispatcher
+            .function_registry
+            .get_function(&function_id)
+            .expect("Should never have a lookup for non registered function")
+        else {
+            self.awaited
+                .push(Box::pin(future::ready(meta_invocation_error(&function_id))));
+            return;
+        };
+        // checked before running any planner, so no engine time is spent on a plan that could
+        // not be run anyway
+        let meta = self.meta;
+        if let Some(max_depth) = dispatcher.max_meta_depth {
+            if meta.depth >= max_depth {
+                self.awaited.push(Box::pin(future::ready(meta_depth_error(
+                    &function_id,
+                    max_depth,
+                ))));
+                return;
+            }
+        }
+        for input in inv_input_iter {
+            let recorder = self.new_child_recorder(&function_id, composition_idx, input.len());
+            let function_id = function_id.clone();
+            let planner = planner.clone();
+            let application = application.clone();
+            self.awaited.push(Box::pin(async move {
+                dispatcher
+                    .queue_meta_function(
+                        composition_id,
+                        function_id,
+                        planner,
+                        application,
+                        input,
+                        caching,
+                        recorder,
+                        meta,
+                    )
+                    .await
+                    .map(|items| (composition_idx, items))
+            }));
+        }
+    }
+}
+
+/// The error for applying a metafunction while already nested in the maximum number of plans.
+fn meta_depth_error<T>(function_id: &FunctionId, max_depth: usize) -> DandelionResult<T> {
+    err_dandelion!(DandelionError::FunctionRegistry(
+        FunctionRegistryError::MetaRecursionLimit(format!(
+            "Cannot apply metafunction {}: metafunction plans can be nested at most {} deep",
+            function_id, max_depth
+        )),
+    ))
+}
+
+/// The error for invoking a function as metafunction that is none or vice versa.
+fn meta_invocation_error<T>(function_id: &FunctionId) -> DandelionResult<T> {
+    err_dandelion!(DandelionError::FunctionRegistry(
+        FunctionRegistryError::InvalidMetaInvocation(format!(
+            "{} can only be invoked as metafunction if it is one and only by a metafunction \
+             application in a composition",
+            function_id
+        )),
+    ))
 }
 
 // TODO: Here and in the registry replace Arc<Box<...>> with static references from leaked boxes for
@@ -172,6 +277,9 @@ pub struct Dispatcher {
     work_queue: WorkQueue,
     domains: Vec<Arc<Box<dyn MemoryDomain>>>,
     any_sharding_mode: AnyShardingMode,
+    /// Maximum number of metafunction plans a metafunction application can be nested in.
+    /// None means unlimited, Some(0) disables metafunctions.
+    max_meta_depth: Option<usize>,
     // TODO: The composition ids currently just go up from 0, there is no overflow handling.
     //       We are not expecting to overflow, but this should be handled for proper deployments.
     composition_id: AtomicUsize,
@@ -185,6 +293,7 @@ impl Dispatcher {
         memory_resources: BTreeMap<DomainType, MemoryResource>,
         work_queue: WorkQueue,
         any_sharding_mode: AnyShardingMode,
+        max_meta_depth: Option<usize>,
     ) -> DandelionResult<Self> {
         // get machine specific configurations
         let domains = get_available_domains(memory_resources);
@@ -209,6 +318,7 @@ impl Dispatcher {
             work_queue,
             domains,
             any_sharding_mode,
+            max_meta_depth,
             composition_id: AtomicUsize::new(0),
         })
     }
@@ -229,6 +339,26 @@ impl Dispatcher {
         let function_id = Arc::new(function_name);
         let domain_type = engine_type.get_domain_type();
         self.function_registry.insert_function(
+            function_id,
+            engine_type,
+            self.domains[domain_type as usize].clone(),
+            ctx_size,
+            path,
+            metadata,
+        )
+    }
+
+    pub fn insert_meta_function(
+        &self,
+        function_name: String,
+        engine_type: EngineType,
+        ctx_size: usize,
+        path: String,
+        metadata: Metadata,
+    ) -> DandelionResult<()> {
+        let function_id = Arc::new(function_name);
+        let domain_type = engine_type.get_domain_type();
+        self.function_registry.insert_meta_function(
             function_id,
             engine_type,
             self.domains[domain_type as usize].clone(),
@@ -333,6 +463,7 @@ impl Dispatcher {
                 inputs,
                 caching,
                 recorder.clone(),
+                MetaContext::default(),
             )
             .await?;
 
@@ -348,6 +479,7 @@ impl Dispatcher {
         inputs: Vec<DataSet>,
         caching: bool,
         recorder: Recorder,
+        meta: MetaContext,
     ) -> DandelionResult<ExecutionOutput> {
         // build up ready sets
         trace!("queue composition");
@@ -359,6 +491,7 @@ impl Dispatcher {
             recorder,
             children: vec![None; composition.num_functions()],
             awaited: FuturesUnordered::new(),
+            meta,
         };
 
         composition.start_execution(inputs, &mut ready_invocations);
@@ -381,6 +514,129 @@ impl Dispatcher {
             .into_iter()
             .map(|set| set.items)
             .collect())
+    }
+
+    /// Runs a user defined function on an engine.
+    async fn queue_compute_function(
+        &self,
+        composition_id: usize,
+        function_id: FunctionId,
+        func_info: FunctionInfo,
+        input_sets: Vec<DataSet>,
+        caching: bool,
+        recorder: Recorder,
+    ) -> DandelionResult<ExecutionOutput> {
+        let function_alternatives = func_info
+            .alternatives
+            .read()
+            .expect("Function registry lock is poisoned!")
+            .clone();
+
+        let metadata = func_info.metadata;
+        #[cfg(feature = "log_function_stdio")]
+        let stdio_index = metadata.output_sets.iter().position(|name| name == "stdio");
+        // run on engine
+        trace!(
+            "Running function {} with input sets {:?} and output sets {:?} and alternatives: {:?}",
+            function_id,
+            metadata
+                .input_sets
+                .iter()
+                .map(|(name, _)| name)
+                .collect_vec(),
+            metadata.output_sets,
+            function_alternatives
+        );
+        let args = WorkToDo::FunctionArguments {
+            function_id: function_id.clone(),
+            function_alternatives,
+            input_sets,
+            metadata,
+            caching,
+            recorder: recorder.clone(),
+        };
+
+        let sets = self
+            .work_queue
+            .enqueue(args, composition_id)?
+            .await?
+            .get_data_items();
+        recorder.set_timestamp_now(Timestamp::FutureReturn);
+
+        #[cfg(feature = "log_function_stdio")]
+        log_io_sets(&sets, stdio_index, &function_id)?;
+
+        Ok(sets)
+    }
+
+    /// Runs a metafunction application: the planner on the planner inputs and the metadata of the
+    /// data inputs and outputs, then the composition it returns on the data inputs.
+    async fn queue_meta_function(
+        &self,
+        composition_id: usize,
+        function_id: FunctionId,
+        planner: FunctionInfo,
+        application: Arc<MetaApplication>,
+        mut input_sets: Vec<DataSet>,
+        caching: bool,
+        mut recorder: Recorder,
+        meta: MetaContext,
+    ) -> DandelionResult<ExecutionOutput> {
+        let data_inputs = input_sets.split_off(application.num_planner_inputs);
+        let mut planner_inputs = input_sets;
+        planner_inputs.push(input_metadata_set(&application.input_names, &data_inputs)?);
+        planner_inputs.push(output_metadata_set(&application.output_names)?);
+
+        // planner is executed as normal function
+        let planner_recorder =
+            Recorder::new_from_parent(function_id.clone(), planner_inputs.len(), &recorder);
+        let planner_output = self
+            .queue_compute_function(
+                composition_id,
+                function_id.clone(),
+                planner,
+                planner_inputs,
+                caching,
+                planner_recorder.clone(),
+            )
+            .await?;
+
+        // parse plan is a string of composition DSL
+        // TODO: instead of using string and composition DSL, use own format to make it
+        // easier to write in SDK & save the parsing pass here
+        let (plan_id, plan, num_additional_sets) = parse_plan(
+            &self.function_registry,
+            &function_id,
+            &read_composition(&planner_output)?,
+            &application,
+        )?;
+        debug!("Metafunction {} planned {}", function_id, plan_id);
+        // the plan inputs returned by the planner are passed to the plan after the data inputs
+        let mut plan_inputs = data_inputs;
+        plan_inputs.extend(additional_sets(&planner_output, num_additional_sets)?);
+
+        // the composition returned by the planner is executed normally via queue_composition
+        let plan_recorder = Recorder::new_from_parent(plan_id, plan_inputs.len(), &recorder);
+        let result = self
+            .queue_composition(
+                composition_id,
+                Composition::from_template(
+                    &plan,
+                    self.any_sharding_mode.clone(),
+                    &self.function_registry,
+                ),
+                plan_inputs,
+                caching,
+                plan_recorder.clone(),
+                meta.nested(),
+            )
+            .await;
+        recorder.add_children(vec![
+            Some(vec![planner_recorder]),
+            Some(vec![plan_recorder]),
+        ]);
+        recorder.set_timestamp_now(Timestamp::FutureReturn);
+        result
     }
 
     /// returns a vector of pairs of a index and a composition set
@@ -409,48 +665,19 @@ impl Dispatcher {
                 result
             }
             FunctionType::Function(func_info) => {
-                let function_alternatives = func_info
-                    .alternatives
-                    .read()
-                    .expect("Function registry lock is poisoned!")
-                    .clone();
-
-                let metadata = func_info.metadata;
-                #[cfg(feature = "log_function_stdio")]
-                let stdio_index = metadata.output_sets.iter().position(|name| name == "stdio");
-                // run on engine
-                trace!(
-                        "Running function {} with input sets {:?} and output sets {:?} and alternatives: {:?}",
-                        function_id,
-                        metadata
-                            .input_sets
-                            .iter()
-                            .map(|(name, _)| name)
-                            .collect_vec(),
-                        metadata.output_sets,
-                        function_alternatives
-                    );
-                let args = WorkToDo::FunctionArguments {
-                    function_id: function_id.clone(),
-                    function_alternatives,
+                self.queue_compute_function(
+                    composition_id,
+                    function_id,
+                    func_info,
                     input_sets,
-                    metadata,
                     caching,
-                    recorder: recorder.clone(),
-                };
-
-                let sets = self
-                    .work_queue
-                    .enqueue(args, composition_id)?
-                    .await?
-                    .get_data_items();
-                recorder.set_timestamp_now(Timestamp::FutureReturn);
-
-                #[cfg(feature = "log_function_stdio")]
-                log_io_sets(&sets, stdio_index, &function_id)?;
-
-                Ok(sets)
+                    recorder,
+                )
+                .await
             }
+            // cannot directly run a MetaFunction. To run a metafunction, there needs to be a MetaFunctionApplication.
+            // This can currently only happen in a composition.
+            FunctionType::MetaFunction(_) => meta_invocation_error(&function_id),
             FunctionType::Composition(comp_info) => {
                 self.queue_composition(
                     composition_id,
@@ -462,6 +689,8 @@ impl Dispatcher {
                     input_sets,
                     caching,
                     recorder,
+                    // invoked directly, not from within a composition
+                    MetaContext::default(),
                 )
                 .await
             }

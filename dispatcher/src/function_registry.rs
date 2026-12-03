@@ -1,3 +1,6 @@
+use crate::meta_function::{
+    COMPOSITION_SET, INPUT_METADATA_SET, OUTPUT_METADATA_SET, PLAN_INPUTS_SET,
+};
 use composition::CompositionTemplate;
 use dandelion_commons::{
     err_dandelion, CompositionError, DandelionError, DandelionResult, FunctionId,
@@ -63,6 +66,8 @@ pub enum FunctionType {
     SystemFunction(SystemFunction),
     /// A user defined function.
     Function(FunctionInfo),
+    /// A user defined meta function.
+    MetaFunction(FunctionInfo),
     /// A composition of functions.
     Composition(CompositionInfo),
 }
@@ -70,23 +75,25 @@ pub enum FunctionType {
 /// A `BTreeMap` linking function identifiers to function types.
 type FunctionMap = BTreeMap<String, FunctionType>;
 
-// inserts the function into the function map
+// inserts the function into the function map, as planner of a metafunction if is_meta is set
 fn fmap_insert_function(
     fmap: &mut FunctionMap,
     key: FunctionId,
     func_alt: FunctionAlternative,
     func_meta: Metadata,
+    is_meta: bool,
 ) -> DandelionResult<()> {
-    match fmap.get_mut(&(*key)) {
+    match fmap.get(&(*key)) {
         Some(entry) => {
-            let func_info = match entry {
-                FunctionType::Function(info) => info,
-                FunctionType::SystemFunction(_) => {
+            let func_info = match (entry, is_meta) {
+                (FunctionType::Function(info), false) => info,
+                (FunctionType::MetaFunction(info), true) => info,
+                (FunctionType::SystemFunction(_), _) => {
                     return err_dandelion!(DandelionError::FunctionRegistry(
                         FunctionRegistryError::InvalidSystemInsert((*key).clone()),
                     ));
                 }
-                FunctionType::Composition(_) => {
+                _ => {
                     return err_dandelion!(DandelionError::FunctionRegistry(
                         FunctionRegistryError::TypeConflictInsert((*key).clone()),
                     ));
@@ -111,7 +118,11 @@ fn fmap_insert_function(
                 alternatives: Arc::new(RwLock::new(vec![Arc::new(func_alt)])),
                 metadata: Arc::new(func_meta),
             };
-            fmap.insert((*key).clone(), FunctionType::Function(func_info));
+            let entry = match is_meta {
+                false => FunctionType::Function(func_info),
+                true => FunctionType::MetaFunction(func_info),
+            };
+            fmap.insert((*key).clone(), entry);
         }
     };
     Ok(())
@@ -205,6 +216,81 @@ impl FunctionRegistry {
         path: String,
         metadata: Metadata,
     ) -> DandelionResult<()> {
+        self.insert_alternative(
+            function_id,
+            engine_type,
+            static_domain,
+            context_size,
+            path,
+            metadata,
+            false,
+        )
+    }
+
+    /// Inserts the planner of a metafunction into the function registry. The metadata holds the
+    /// planner params as input sets and no output sets, the sets passed to every planner and the
+    /// sets every planner returns are added.
+    pub fn insert_meta_function(
+        &self,
+        function_id: FunctionId,
+        engine_type: EngineType,
+        static_domain: Arc<Box<dyn MemoryDomain>>,
+        context_size: usize,
+        path: String,
+        mut metadata: Metadata,
+    ) -> DandelionResult<()> {
+        if !metadata.output_sets.is_empty() {
+            return err_dandelion!(DandelionError::FunctionRegistry(
+                FunctionRegistryError::InvalidMetaInsert(format!(
+                    "Metafunction {} cannot have output sets, its planner returns the '{}' and \
+                     '{}' sets",
+                    function_id, COMPOSITION_SET, PLAN_INPUTS_SET
+                )),
+            ));
+        }
+
+        // TODO: currently we're simply creating new input sets to pass the metadata. Maybe we can pass these things 
+        // via the metadata we're passing anyways to avoid having to create input sets behind the scenes
+        if let Some((reserved, _)) = metadata
+            .input_sets
+            .iter()
+            .find(|(name, _)| name == INPUT_METADATA_SET || name == OUTPUT_METADATA_SET)
+        {
+            return err_dandelion!(DandelionError::FunctionRegistry(
+                FunctionRegistryError::InvalidMetaInsert(format!(
+                    "Input set {} of metafunction {} is reserved for the planner",
+                    reserved, function_id
+                )),
+            ));
+        }
+        metadata
+            .input_sets
+            .push((INPUT_METADATA_SET.to_string(), None));
+        metadata
+            .input_sets
+            .push((OUTPUT_METADATA_SET.to_string(), None));
+        metadata.output_sets = vec![COMPOSITION_SET.to_string(), PLAN_INPUTS_SET.to_string()];
+        self.insert_alternative(
+            function_id,
+            engine_type,
+            static_domain,
+            context_size,
+            path,
+            metadata,
+            true,
+        )
+    }
+
+    fn insert_alternative(
+        &self,
+        function_id: FunctionId,
+        engine_type: EngineType,
+        static_domain: Arc<Box<dyn MemoryDomain>>,
+        context_size: usize,
+        path: String,
+        metadata: Metadata,
+        is_meta: bool,
+    ) -> DandelionResult<()> {
         // check that path exists
         if !Path::new(&path).exists() {
             return err_dandelion!(DandelionError::FunctionRegistry(
@@ -229,7 +315,7 @@ impl FunctionRegistry {
             .function_map
             .write()
             .expect("Function registry lock poisoned!");
-        fmap_insert_function(&mut lock_guard, function_id, func_alt, metadata)
+        fmap_insert_function(&mut lock_guard, function_id, func_alt, metadata, is_meta)
     }
 
     /// Inserts the composition into the function registry.
@@ -272,6 +358,14 @@ impl composition::Registry for FunctionRegistry {
                     &func_info.metadata.input_sets,
                     &func_info.metadata.output_sets,
                 ),
+                FunctionType::MetaFunction(_) => {
+                    return err_dandelion!(DandelionError::Composition(
+                        CompositionError::InvalidFunctionDeclaration(format!(
+                            "{} is a metafunction and has to be declared as such",
+                            id
+                        )),
+                    ))
+                }
                 FunctionType::Composition(comp_info) => (
                     &comp_info.metadata.input_sets,
                     &comp_info.metadata.output_sets,
@@ -320,6 +414,50 @@ impl composition::Registry for FunctionRegistry {
         Ok(())
     }
 
+    /// Confirms the declared metafunction is registered with a planner taking matching params.
+    fn check_meta_declaration(&self, id: &str, params: &[&str]) -> DandelionResult<()> {
+        let lock_guard = self
+            .function_map
+            .read()
+            .expect("Function registry lock poisoned!");
+        let planner = match lock_guard.get(id) {
+            Some(FunctionType::MetaFunction(planner)) => planner,
+            Some(_) => {
+                return err_dandelion!(DandelionError::Composition(
+                    CompositionError::InvalidFunctionDeclaration(format!(
+                        "{} is not a metafunction",
+                        id
+                    )),
+                ))
+            }
+            None => {
+                return err_dandelion!(DandelionError::Composition(
+                    CompositionError::InvalidFunctionDeclaration(format!(
+                        "Unknown metafunction {}",
+                        id
+                    )),
+                ))
+            }
+        };
+        // the last two input sets are the metadata sets added at registration
+        let input_sets = &planner.metadata.input_sets;
+        let planner_params = &input_sets[..input_sets.len() - 2];
+        if params.len() != planner_params.len()
+            || params
+                .iter()
+                .zip_eq(planner_params.iter())
+                .any(|(decl_name, (metadata_name, _))| *decl_name != *metadata_name)
+        {
+            return err_dandelion!(DandelionError::Composition(
+                CompositionError::InvalidFunctionDeclaration(format!(
+                    "Metafunction arguments do not match registration for metafunction {}.",
+                    id
+                )),
+            ));
+        }
+        Ok(())
+    }
+
     /// Simple lookup whether an identifier is already registered.
     fn id_exists(&self, id: &str) -> bool {
         let lock_guard = self
@@ -338,6 +476,7 @@ impl composition::Registry for FunctionRegistry {
         match lock_guard.get(&(**id)) {
             Some(func_type) => match func_type {
                 FunctionType::Function(func_info) => Ok(func_info.metadata.min_set_bytes.clone()),
+                FunctionType::MetaFunction(planner) => Ok(planner.metadata.min_set_bytes.clone()),
                 FunctionType::Composition(comp_info) => {
                     Ok(comp_info.metadata.min_set_bytes.clone())
                 }

@@ -13,6 +13,9 @@ message RegisterFunction {
     repeated RegistrationSet input_sets = 6;
     repeated string output_sets = 7;
     repeated uint64 min_set_bytes = 8;
+    // Whether the binary is the planner of a metafunction, which returns the composition to run
+    // in its place. The input sets are the planner params and there are no output sets.
+    bool meta_function = 9;
 }
 
 message RegisterComposition {

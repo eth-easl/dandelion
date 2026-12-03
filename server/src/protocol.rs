@@ -41,6 +41,8 @@ pub struct RegisterFunction {
     pub input_sets: Vec<(String, Option<DataSet>)>,
     pub output_sets: Vec<String>,
     pub min_set_bytes: Vec<usize>,
+    /// Whether the binary is the planner of a metafunction
+    pub meta_function: bool,
 }
 
 #[derive(Debug)]
@@ -215,6 +217,7 @@ impl RegisterFunction {
                 .into_iter()
                 .map(|size| size as usize)
                 .collect(),
+            meta_function: metadata.meta_function,
         })
     }
 }

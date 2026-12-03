@@ -42,6 +42,10 @@ pub struct PreloadFunc {
     pub bin_path: String,
     #[serde(rename = "metadata")]
     pub metadata: FuncMetadata,
+    /// Whether the binary is the planner of a metafunction. Its input sets are the planner
+    /// params and it must not declare output sets.
+    #[serde(rename = "metaFunction", default)]
+    pub meta_function: bool,
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -54,7 +58,7 @@ struct PreloadFile {
 pub struct FuncMetadata {
     #[serde(rename = "inputSets")]
     pub input_sets: Vec<String>,
-    #[serde(rename = "outputSets")]
+    #[serde(rename = "outputSets", default)]
     pub output_sets: Vec<String>,
     #[serde(rename = "minSetBytes", default)]
     pub min_set_bytes: Vec<usize>,
@@ -240,6 +244,11 @@ pub struct DandelionConfig {
     #[arg(long, env, default_value_t = AnyShardingMode::AutoSharding(DEFAULT_AUTOSHARDING_OFFLOAD_CONST))]
     #[serde(default)]
     pub any_sharding_mode: AnyShardingMode,
+    /// Maximum number of metafunction plans a metafunction application can be nested in.
+    /// Unlimited when not set, 0 disables metafunctions.
+    #[arg(long, env)]
+    #[serde(default)]
+    pub max_meta_depth: Option<usize>,
 
     // (optional) preload config
     #[arg(long, env, default_value = "")]
@@ -318,6 +327,7 @@ impl DandelionConfig {
             any_sharding_mode,
             AnyShardingMode::AutoSharding(DEFAULT_AUTOSHARDING_OFFLOAD_CONST)
         );
+        merge_option!(max_meta_depth);
         merge_clone!(bin_preload_path, String::from(""));
         merge_clone!(folder_path, String::from(DEFAULT_FOLDER_PATH));
         merge!(node_id, 0);

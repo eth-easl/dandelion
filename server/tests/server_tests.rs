@@ -166,6 +166,7 @@ mod server_tests {
                 name: function_name.clone(),
                 context_size: 0x802_0000,
                 min_set_bytes: vec![],
+                meta_function: false,
                 executable: Some(executable),
                 engine_type,
                 input_sets: vec![proto::RegistrationSet {
