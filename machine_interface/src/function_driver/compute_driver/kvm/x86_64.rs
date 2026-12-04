@@ -214,7 +214,17 @@ impl ResetState {
         let xregs = self.xregs;
         set_interrupt_table(&mut sregs);
         let pages = set_page_table(&mut sregs, kvm_context, stack_pointer)?;
-
+        // KVM flushes the guest TLB on KVM_SET_SREGS only if one of the
+        // CR0/CR3/CR4/EFER registers changes.
+        // Two functions that run one after the other in the same VM can get
+        // the same page for their root page table, so the CR3 value doesn't
+        // change and the second function would run on stale TLB entries of the first.
+        // Therefore, we need to force a TLB flush before every function invocation.
+        // One way to do that is setting the registers once with CR4.PGE flipped (a CR4 change,
+        // so KVM flushes) and then with the intended value, before the vCPU runs.
+        let mut flush_sregs = sregs;
+        flush_sregs.cr4 ^= CR4_PGE;
+        vcpu.set_sregs(&flush_sregs).unwrap();
         vcpu.set_sregs(&sregs).unwrap();
         vcpu.set_xcrs(&xregs).unwrap();
         vcpu.set_regs(&kvm_regs {
