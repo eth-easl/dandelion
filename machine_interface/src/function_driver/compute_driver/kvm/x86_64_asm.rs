@@ -205,8 +205,12 @@ page_fault_exception_handler:
    mov rax, {ROOT_CR3_UPPER}
    shl rax, 32
    mov rbx, {ROOT_CR3_LOWER}
-   add rax, rbx
-   mov cr3, rax
+   add rax, rbx",
+// When using PCIDs, a CR3 load only keeps the cached translations with the same PCID when the
+// 63 bit of the CR3 register is set.
+   #[cfg(not(feature = "no_pcid"))]
+   "bts rax, 63",
+   "mov cr3, rax
    # this handler assumes 4 level paging
    # each linear address consists of the following
    # 47 .. 39 | 38 .. 30 | 29 .. 21 | 20 .. 12 | 11 .. 0
@@ -283,8 +287,12 @@ page_fault_exception_handler:
    "or rax, {PDE64_ALL_ALLOWED}
    mov [r13], rax # set the entry with the new page
    # out 34, eax
-9: 
-   mov cr3, r8 # restore the user page table
+9: ",
+   // if PCIDs are enabled, a CR3 load keeps the cached translations of the PCID it
+   // loads only when bit 63 is set
+   #[cfg(not(feature = "no_pcid"))]
+   "bts r8, 63",
+   "mov cr3, r8 # restore the user page table
    mov rax, cr2 # load the faulting address
    invlpg [rax] # invalided previous entry
    # restore the registers
