@@ -68,6 +68,7 @@ fn check_memory_leak_oom() {
                     size: mat_bytes,
                 },
                 key: 0,
+                logical_size: 0,
             }],
             total_size: mat_bytes,
         }));
@@ -161,6 +162,7 @@ fn check_memory_leak_success() {
                 size: mat_bytes,
             },
             key: 0,
+            logical_size: 0,
         }],
         total_size: mat_bytes,
     }));

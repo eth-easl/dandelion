@@ -72,6 +72,7 @@ pub fn single_domain_and_engine_matmul(
                 size: mat_size,
             },
             key: 0,
+            logical_size: 0,
         }],
     })];
 
@@ -124,6 +125,7 @@ pub fn composition_single_matmul(
                 size: mat_size,
             },
             key: 0,
+            logical_size: 0,
         }],
     })];
 
@@ -258,6 +260,7 @@ pub fn composition_parallel_matmul(
                     size: mat_a_size,
                 },
                 key: 0,
+                logical_size: 0,
             },
             ContextDataItem {
                 ident: String::from(""),
@@ -266,6 +269,7 @@ pub fn composition_parallel_matmul(
                     size: mat_b_size,
                 },
                 key: 1,
+                logical_size: 0,
             },
         ],
         total_size: mat_a_size + mat_b_size,
@@ -322,6 +326,7 @@ pub fn composition_chain_matmul(
                 size: data_size,
             },
             key: 0,
+            logical_size: 0,
         }],
         total_size: data_size,
     })];
@@ -388,6 +393,7 @@ pub fn composition_diamond_matmac(
                     size: mat_a_size,
                 },
                 key: 0,
+                logical_size: 0,
             }],
             total_size: mat_a_size,
         }),
@@ -399,6 +405,7 @@ pub fn composition_diamond_matmac(
                     size: mat_b_size,
                 },
                 key: 0,
+                logical_size: 0,
             }],
             total_size: mat_b_size,
         }),
@@ -410,6 +417,7 @@ pub fn composition_diamond_matmac(
                     size: mat_b_size,
                 },
                 key: 0,
+                logical_size: 0,
             }],
             total_size: mat_b_size,
         }),
@@ -490,6 +498,7 @@ pub fn composition_chain_large_matmac(
                     size: mat_a_size,
                 },
                 key: 0,
+                logical_size: 0,
             }],
             total_size: mat_a_size,
         }),
@@ -501,6 +510,7 @@ pub fn composition_chain_large_matmac(
                     size: mat_b_size,
                 },
                 key: 0,
+                logical_size: 0,
             }],
             total_size: mat_b_size,
         }),

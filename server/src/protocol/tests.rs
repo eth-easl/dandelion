@@ -378,6 +378,7 @@ fn test_invalid_output() {
             ident: "item".into(),
             key: 0,
             data: Position { offset: 0, size: 1 },
+            logical_size: 0,
         }],
     })];
     let outputs = DataSet::from_context(context)

@@ -390,6 +390,8 @@ pub enum UserError {
     /// Configured context is too small for execution,
     /// can happen in KVM zero copy, since each item takes up 2 as much virtual space
     SmallContext,
+    /// Function was built against an incompatible version of the platform interface (SDK)
+    AbiVersionMismatch { expected: u32, found: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq)]

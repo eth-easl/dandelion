@@ -20,6 +20,8 @@ pub struct ContextDataItem {
     pub ident: String,
     pub key: u32,
     pub data: Position,
+    /// Guest-defined logical size of the item.
+    pub logical_size: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -396,6 +398,7 @@ pub fn transfer_data_item(
                 size: source_item.data.size,
             },
             key: source_item.key,
+            logical_size: source_item.logical_size,
         });
 
         log::trace!("transfering item {} to new set", source_item.ident);

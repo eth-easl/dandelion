@@ -417,17 +417,14 @@ impl RemoteDataClient for HttpRemoteDataClient {
                 let item_size = item.size();
                 resolved_items.push((
                     *set_index,
-                    DataItem::new_local(
-                        item.ident.clone(),
-                        item.key,
-                        LocalData {
-                            ctx: context.clone(),
-                            pos: Position {
-                                offset,
-                                size: item_size,
-                            },
+                    // keeps ident, key and logical size of the remote item
+                    item.with_data(ItemData::Local(LocalData {
+                        ctx: context.clone(),
+                        pos: Position {
+                            offset,
+                            size: item_size,
                         },
-                    ),
+                    })),
                 ));
                 offset += item_size;
             }

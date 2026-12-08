@@ -34,7 +34,8 @@ message RemoteData {
 message MetadataItem {
     string ident = 1;
     uint32 key = 2;
-    ItemData data = 3; 
+    ItemData data = 3;
+    uint64 logical_size = 4;
 }
 
 message MetadataSet {

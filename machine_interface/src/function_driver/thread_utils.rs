@@ -226,6 +226,7 @@ fn run_thread<E: EngineLoop>(core_id: u8, mut queue: impl EngineWorkQueue, mut e
                                 ident: source_item.ident.clone(),
                                 key: source_item.key,
                                 data: local_item.pos,
+                                logical_size: source_item.logical_size,
                             };
                             let transfer_result = context::transfer_data_item(
                                 &mut function_context,

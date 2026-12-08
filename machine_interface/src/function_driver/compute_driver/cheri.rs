@@ -5,7 +5,7 @@ use crate::{
         thread_utils::{start_thread, EngineLoop},
         ComputeResource, Driver, EngineWorkQueue,
     },
-    interface::{read_output_structs, setup_input_structs},
+    interface::{output_data_items, read_output_structs, setup_input_structs},
     util::elf_parser,
     DataRequirement, DataRequirementList, DataSet, Position,
 };
@@ -14,7 +14,7 @@ use dandelion_commons::{err_dandelion, DandelionError, DandelionResult};
 use libc::size_t;
 use memory::{
     context::{Context, ContextDataItem, ContextDataSet, ContextTrait, ContextType, MemoryDomain},
-    DataItem, LocalData,
+    DataItem,
 };
 use std::sync::Arc;
 
@@ -78,27 +78,9 @@ impl EngineLoop for CheriLoop {
             1 => err_dandelion!(DandelionError::OutOfMemory),
             _ => err_dandelion!(DandelionError::NotImplemented),
         }?;
-        let (exit_code, proto_items) =
+        let (exit_code, output_sets) =
             read_output_structs::<u64, u64>(&mut context, elf_config.system_data_offset)?;
-        let context_arc = Arc::new(context);
-        let mut set_vec = Vec::with_capacity(proto_items.len());
-        for set in proto_items {
-            set_vec.push(Arc::new(
-                set.into_iter()
-                    .map(|(ident, key, pos)| {
-                        DataItem::new_local(
-                            ident,
-                            key,
-                            LocalData {
-                                ctx: context_arc.clone(),
-                                pos,
-                            },
-                        )
-                    })
-                    .collect(),
-            ));
-        }
-        Ok((exit_code, set_vec))
+        Ok((exit_code, output_data_items(Arc::new(context), output_sets)))
     }
 }
 
@@ -174,6 +156,7 @@ impl Driver for CheriDriver {
                     size: position.size,
                 },
                 key: 0,
+                logical_size: 0,
             });
             total_size += position.size;
         }

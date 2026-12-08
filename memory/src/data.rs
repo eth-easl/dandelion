@@ -134,31 +134,61 @@ pub struct DataItemInner {
     pub ident: String,
     pub key: u32,
     pub data: ItemData,
+    /// Guest-defined logical size of the item (e.g. a number of records), in units chosen by the
+    /// function that produced it. The platform does not interpret it, but carries it along with
+    /// the item and sums it up per set for the planners of metafunctions. 0 if never set.
+    pub logical_size: u64,
 }
 
 impl DataItem {
+    /// Creates a new item without a logical size (0).
     pub fn new(ident: String, key: u32, data: ItemData) -> Self {
-        DataItem {
-            inner: Arc::new(DataItemInner { ident, key, data }),
-        }
-    }
-
-    pub fn new_local(ident: String, key: u32, local: LocalData) -> Self {
         DataItem {
             inner: Arc::new(DataItemInner {
                 ident,
                 key,
-                data: ItemData::Local(local),
+                data,
+                logical_size: 0,
             }),
         }
     }
 
+    /// Creates a new local item without a logical size.
+    pub fn new_local(ident: String, key: u32, local: LocalData) -> Self {
+        Self::new(ident, key, ItemData::Local(local))
+    }
+
+    /// Creates a new IO item without a logical size.
     pub fn new_io(ident: String, key: u32, io_data: IoData) -> Self {
+        Self::new(ident, key, ItemData::Io(io_data))
+    }
+
+    /// Sets the logical size of the item.
+    pub fn with_logical_size(mut self, logical_size: u64) -> Self {
+        Arc::make_mut(&mut self.inner).logical_size = logical_size;
+        self
+    }
+
+    /// Returns a copy of the item with a different ident, keeping its key, data and logical size.
+    pub fn with_ident(&self, ident: String) -> Self {
         DataItem {
             inner: Arc::new(DataItemInner {
                 ident,
-                key,
-                data: ItemData::Io(io_data),
+                key: self.key,
+                data: self.data.clone(),
+                logical_size: self.logical_size,
+            }),
+        }
+    }
+
+    /// Returns a copy of the item with different data, keeping its ident, key and logical size.
+    pub fn with_data(&self, data: ItemData) -> Self {
+        DataItem {
+            inner: Arc::new(DataItemInner {
+                ident: self.ident.clone(),
+                key: self.key,
+                data,
+                logical_size: self.logical_size,
             }),
         }
     }
@@ -273,6 +303,7 @@ impl DataSet {
                                         pos: ctx_itm.data,
                                     },
                                 )
+                                .with_logical_size(ctx_itm.logical_size)
                             })
                             .collect();
                         DataSet {

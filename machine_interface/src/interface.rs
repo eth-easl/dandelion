@@ -3,9 +3,10 @@ use dandelion_commons::{dandelion_err, err_dandelion, DandelionError, DandelionR
 use libc::{c_int, size_t, uintptr_t};
 use log::trace;
 use memory::{
-    context::{Context, ContextTrait},
-    DataSet,
+    context::{Context, ContextDataItem, ContextTrait},
+    DataItem, DataSet, LocalData,
 };
+use std::sync::Arc;
 extern crate alloc;
 
 pub trait SizedIntTrait
@@ -91,9 +92,15 @@ pub mod _native {
     }
 }
 
+/// Version of the interface between the platform and functions, i.e. of the layout of the structs
+/// in this file. Needs to be increased on every incompatible change and match the version the SDK
+/// puts into the system data of a function.
+pub const DANDELION_ABI_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Default)]
 #[repr(C)]
 pub struct DandelionSystemData<PtrT: SizedIntTrait, SizeT: SizedIntTrait> {
+    abi_version: u32, // uint32_t
     exit_code: c_int,
     heap_begin: PtrT,       // uintptr_t,
     heap_end: PtrT,         // uintptr_t,
@@ -121,6 +128,44 @@ struct IoBufferDescriptor<PtrT: SizedIntTrait, SizeT: SizedIntTrait> {
     data: PtrT,       // uintptr_t,
     data_len: SizeT,  // size_t,
     key: SizeT,       // size_t,
+    // Optional (defaults to 0) guest-defined logical size of the item. Summed up by the platform.
+    logical_size: u64, // uint64_t
+}
+
+// The layout of the structs shared with functions has to match the one the SDK uses exactly, which we check at compile time.
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    type SystemData = DandelionSystemData<u64, u64>;
+    type BufferDescriptor = IoBufferDescriptor<u64, u64>;
+    assert!(offset_of!(SystemData, abi_version) == 0);
+    assert!(offset_of!(SystemData, exit_code) == 4);
+    assert!(offset_of!(SystemData, heap_begin) == 8);
+    assert!(size_of::<SystemData>() == 72);
+    assert!(offset_of!(BufferDescriptor, logical_size) == 40);
+    assert!(size_of::<BufferDescriptor>() == 48);
+};
+
+/// Checks that the function was built against the interface version of this platform. The SDK
+/// initializes the `abi_version` of the system data statically, so it can be read from the loaded
+/// binary before the platform fills in the rest of the struct.
+fn check_abi_version<PtrT: SizedIntTrait, SizeT: SizedIntTrait>(
+    context: &Context,
+    system_data_offset: usize,
+) -> DandelionResult<()> {
+    let mut found = 0u32;
+    context.read(
+        system_data_offset + core::mem::offset_of!(DandelionSystemData::<PtrT, SizeT>, abi_version),
+        core::slice::from_mut(&mut found),
+    )?;
+    if found != DANDELION_ABI_VERSION {
+        return err_dandelion!(DandelionError::UserError(
+            dandelion_commons::UserError::AbiVersionMismatch {
+                expected: DANDELION_ABI_VERSION,
+                found,
+            }
+        ));
+    }
+    Ok(())
 }
 
 pub fn setup_input_structs<PtrT: SizedIntTrait, SizeT: SizedIntTrait>(
@@ -129,6 +174,8 @@ pub fn setup_input_structs<PtrT: SizedIntTrait, SizeT: SizedIntTrait>(
     input_set_names: &[(String, Option<DataSet>)],
     output_set_names: &[String],
 ) -> DandelionResult<()> {
+    // check the abi version that the binary was built with. Abort on mismatch
+    check_abi_version::<PtrT, SizeT>(context, system_data_offset)?;
     // prepare information to set up input sets, output sets and input buffers
     let input_buffer_number = context
         .content
@@ -176,7 +223,7 @@ pub fn setup_input_structs<PtrT: SizedIntTrait, SizeT: SizedIntTrait>(
         });
         // find buffers
         for b in 0..buffer_len {
-            let (name, offset, size, key) = context.content[c]
+            let (name, offset, size, key, logical_size) = context.content[c]
                 .as_ref()
                 .map(|set| {
                     let buffer = &set.items[b];
@@ -185,9 +232,10 @@ pub fn setup_input_structs<PtrT: SizedIntTrait, SizeT: SizedIntTrait>(
                         buffer.data.offset,
                         buffer.data.size,
                         buffer.key,
+                        buffer.logical_size,
                     )
                 })
-                .unwrap_or((String::from(""), 0, 0, 0));
+                .unwrap_or((String::from(""), 0, 0, 0, 0));
             let name_length = name.len();
             let mut string_offset = 0;
             if name_length != 0 {
@@ -199,6 +247,7 @@ pub fn setup_input_structs<PtrT: SizedIntTrait, SizeT: SizedIntTrait>(
                 data: ptr_t!(offset),
                 data_len: size_t!(size),
                 key: size_t!(key as usize),
+                logical_size,
             });
         }
     }
@@ -252,6 +301,7 @@ pub fn setup_input_structs<PtrT: SizedIntTrait, SizeT: SizedIntTrait>(
     // input set number and pointer (offset)
     // needs to happen after to get correct lower bound on stack
     let system_buffer = DandelionSystemData::<PtrT, SizeT> {
+        abi_version: DANDELION_ABI_VERSION,
         exit_code: -1,
         heap_begin,
         heap_end,
@@ -281,13 +331,41 @@ pub fn write_heap_end<PtrT: SizedIntTrait, SizeT: SizedIntTrait>(
     context.write(offset, &[heap_end])
 }
 
+/// Turns the output items read by read_output_structs into data items backed by the context
+/// the function ran in.
+pub fn output_data_items(
+    context: Arc<Context>,
+    output_sets: Vec<Vec<ContextDataItem>>,
+) -> Vec<Arc<Vec<DataItem>>> {
+    output_sets
+        .into_iter()
+        .map(|set| {
+            Arc::new(
+                set.into_iter()
+                    .map(|item| {
+                        DataItem::new_local(
+                            item.ident,
+                            item.key,
+                            LocalData {
+                                ctx: context.clone(),
+                                pos: item.data,
+                            },
+                        )
+                        .with_logical_size(item.logical_size)
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
 // TODO: change to consume context and return Vec<Vec<DataItem>>
 // Currently need to keep it this way, because KVM contexts to be changed after.
 // Introduce subslicing interface on context types, then can apply this here to get DataItems only covering the specific range of each element.
 pub fn read_output_structs<PtrT: SizedIntTrait, SizeT: SizedIntTrait>(
     context: &mut impl ContextTrait,
     base_address: usize,
-) -> DandelionResult<(i32, Vec<Vec<(String, u32, Position)>>)> {
+) -> DandelionResult<(i32, Vec<Vec<ContextDataItem>>)> {
     // read the system buffer
     let mut system_struct = DandelionSystemData::<PtrT, SizeT>::default();
     context.read(base_address, core::slice::from_mut(&mut system_struct))?;
@@ -333,6 +411,7 @@ pub fn read_output_structs<PtrT: SizedIntTrait, SizeT: SizedIntTrait>(
         data: ptr_t!(0),
         data_len: size_t!(0),
         key: size_t!(0),
+        logical_size: 0,
     };
     output_buffers.resize_with(output_buffer_number, || empty_output_buffer.clone());
     context.read(output_buffers_offset, &mut output_buffers)?;
@@ -383,20 +462,22 @@ pub fn read_output_structs<PtrT: SizedIntTrait, SizeT: SizedIntTrait>(
                 "".to_string()
             };
             log::debug!(
-                "Data item: identifier: {}, offset: {}, size: {}, key: {}",
+                "Data item: identifier: {}, offset: {}, size: {}, key: {}, logical size: {}",
                 ident_string,
                 data_offset,
                 data_length,
-                key
+                key,
+                output_buffer.logical_size
             );
-            buffers.push((
-                ident_string,
-                key as u32,
-                Position {
+            buffers.push(ContextDataItem {
+                ident: ident_string,
+                key: key as u32,
+                data: Position {
                     offset: data_offset,
                     size: data_length,
                 },
-            ));
+                logical_size: output_buffer.logical_size,
+            });
         }
         // always need to push the set, to keep the numbering
         output_sets.push(buffers);

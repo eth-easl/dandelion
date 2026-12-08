@@ -79,6 +79,9 @@ fn test_serialize_invocation_request() {
     let item_1_0_data = 987u64;
     let item_1_1_name = "c";
     let item_1_1_data = 123u128 | (456u128 << 64);
+    let item_0_0_logical_size = 3u64;
+    let item_1_0_logical_size = 0u64;
+    let item_1_1_logical_size = 1u64 << 40;
     let mut data = vec![];
     data.extend_from_slice(&item_0_0_data.to_le_bytes());
     data.extend_from_slice(&item_1_0_data.to_le_bytes());
@@ -95,6 +98,7 @@ fn test_serialize_invocation_request() {
                     size: size_of::<u64>(),
                 },
                 key: 0,
+                logical_size: item_0_0_logical_size,
             }],
             total_size: size_of::<u64>(),
         }),
@@ -107,6 +111,7 @@ fn test_serialize_invocation_request() {
                         size: size_of::<u64>(),
                     },
                     key: 7,
+                    logical_size: item_1_0_logical_size,
                 },
                 ContextDataItem {
                     ident: String::from(item_1_1_name),
@@ -115,6 +120,7 @@ fn test_serialize_invocation_request() {
                         size: size_of::<u128>(),
                     },
                     key: 14,
+                    logical_size: item_1_1_logical_size,
                 },
             ],
             total_size: size_of::<u64>() + size_of::<u128>(),
@@ -152,6 +158,10 @@ fn test_serialize_invocation_request() {
     assert_eq!(item_0_0_name, serialized_metadata_sets[0].items[0].ident);
     assert_eq!(0, serialized_metadata_sets[0].items[0].key);
     assert_eq!(
+        item_0_0_logical_size,
+        serialized_metadata_sets[0].items[0].logical_size
+    );
+    assert_eq!(
         item_data::Data::RemoteData(proto::RemoteData {
             node_id,
             data_id: 0,
@@ -169,6 +179,10 @@ fn test_serialize_invocation_request() {
     assert_eq!(item_1_0_name, serialized_metadata_sets[1].items[0].ident);
     assert_eq!(7, serialized_metadata_sets[1].items[0].key);
     assert_eq!(
+        item_1_0_logical_size,
+        serialized_metadata_sets[1].items[0].logical_size
+    );
+    assert_eq!(
         item_data::Data::RemoteData(proto::RemoteData {
             node_id,
             data_id: 1,
@@ -183,6 +197,10 @@ fn test_serialize_invocation_request() {
     );
     assert_eq!(item_1_1_name, serialized_metadata_sets[1].items[1].ident);
     assert_eq!(14, serialized_metadata_sets[1].items[1].key);
+    assert_eq!(
+        item_1_1_logical_size,
+        serialized_metadata_sets[1].items[1].logical_size
+    );
     assert_eq!(
         item_data::Data::RemoteData(proto::RemoteData {
             node_id,
@@ -245,6 +263,7 @@ fn test_serialize_invocation_request() {
     let item_0_0 = &set_0.items[0];
     assert_eq!(item_0_0_name, item_0_0.ident);
     assert_eq!(0, item_0_0.key);
+    assert_eq!(item_0_0_logical_size, item_0_0.logical_size);
     assert_eq!(size_of_val(&item_0_0_data), item_0_0.size());
     match &item_0_0.data {
         ItemData::Remote(remote_data) => {
@@ -259,6 +278,7 @@ fn test_serialize_invocation_request() {
     let item_1_0 = &set_1.items[0];
     assert_eq!(item_1_0_name, item_1_0.ident);
     assert_eq!(7, item_1_0.key);
+    assert_eq!(item_1_0_logical_size, item_1_0.logical_size);
     assert_eq!(size_of_val(&item_1_0_data), item_1_0.size());
     match &item_1_0.data {
         ItemData::Remote(remote_data) => {
@@ -270,6 +290,7 @@ fn test_serialize_invocation_request() {
     let item_1_1 = &set_1.items[1];
     assert_eq!(item_1_1_name, item_1_1.ident);
     assert_eq!(14, item_1_1.key);
+    assert_eq!(item_1_1_logical_size, item_1_1.logical_size);
     assert_eq!(size_of_val(&item_1_1_data), item_1_1.size());
     match &item_1_1.data {
         ItemData::Remote(remote_data) => {

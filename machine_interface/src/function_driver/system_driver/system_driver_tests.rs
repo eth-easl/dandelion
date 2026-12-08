@@ -75,6 +75,7 @@ fn get_http(
                 size: request_length,
             },
             key: 0,
+            logical_size: 0,
         }],
         total_size: request_length,
     }));
@@ -148,6 +149,7 @@ dolore magna aliquyam erat, sed diam voluptua."#,
                 size: request_length,
             },
             key: 0,
+            logical_size: 0,
         }],
         total_size: request_length,
     }));

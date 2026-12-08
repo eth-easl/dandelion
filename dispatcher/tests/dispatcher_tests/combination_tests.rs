@@ -73,6 +73,7 @@ pub fn fetch_compute(
                 size: data_size,
             },
             key: 0,
+            logical_size: 0,
         }],
         total_size: data_size,
     })];

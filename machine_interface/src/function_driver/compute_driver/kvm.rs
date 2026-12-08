@@ -359,15 +359,16 @@ impl EngineLoop for KvmLoop {
         for set in items {
             set_vec.push(Arc::new(
                 set.into_iter()
-                    .map(|(ident, key, pos)| {
+                    .map(|item| {
                         DataItem::new_local(
-                            ident,
-                            key,
+                            item.ident,
+                            item.key,
                             LocalData {
-                                ctx: Arc::new(kvm_context.get_subcontext(&pos)),
-                                pos,
+                                ctx: Arc::new(kvm_context.get_subcontext(&item.data)),
+                                pos: item.data,
                             },
                         )
+                        .with_logical_size(item.logical_size)
                     })
                     .collect(),
             ));
@@ -453,6 +454,7 @@ impl Driver for KvmDriver {
                     size: required_position.size,
                 },
                 key: 0,
+                logical_size: 0,
             });
         }
         context.content = vec![Some(ContextDataSet { items, total_size })];

@@ -156,6 +156,7 @@ fn engine_matmul_single<Dom: MemoryDomain>(
                 size: 16,
             },
             key: 0,
+            logical_size: 0,
         }],
         total_size: 16,
     }));
@@ -245,6 +246,7 @@ fn engine_matmul_size_sweep<Dom: MemoryDomain>(
                     size: item_size,
                 },
                 key: 0,
+                logical_size: 0,
             }],
             total_size: item_size,
         })];
@@ -329,6 +331,7 @@ fn engine_stdio<Dom: MemoryDomain>(
                     size: stdin_content.len(),
                 },
                 key: 0,
+                logical_size: 0,
             },
             ContextDataItem {
                 ident: "argv".to_string(),
@@ -337,6 +340,7 @@ fn engine_stdio<Dom: MemoryDomain>(
                     size: argv_content.len(),
                 },
                 key: 0,
+                logical_size: 0,
             },
             ContextDataItem {
                 ident: "environ".to_string(),
@@ -345,6 +349,7 @@ fn engine_stdio<Dom: MemoryDomain>(
                     size: env_content.len(),
                 },
                 key: 0,
+                logical_size: 0,
             },
         ],
         total_size: in_data.len() - stdin_offset,
@@ -446,6 +451,7 @@ fn engine_fileio<Dom: MemoryDomain>(
                 size: in_file_content.len(),
             },
             key: 0,
+            logical_size: 0,
         }],
         total_size: in_data.len(),
     }));
@@ -474,6 +480,7 @@ fn engine_fileio<Dom: MemoryDomain>(
                     size: in_file1_content.len(),
                 },
                 key: 0,
+                logical_size: 0,
             },
             ContextDataItem {
                 ident: "in_folder/in_file".to_string(),
@@ -482,6 +489,7 @@ fn engine_fileio<Dom: MemoryDomain>(
                     size: in_file2_content.len(),
                 },
                 key: 0,
+                logical_size: 0,
             },
             ContextDataItem {
                 ident: "in_folder/in_file_two".to_string(),
@@ -490,6 +498,7 @@ fn engine_fileio<Dom: MemoryDomain>(
                     size: in_file3_content.len(),
                 },
                 key: 0,
+                logical_size: 0,
             },
             ContextDataItem {
                 ident: "in_folder/in_folder_two/in_file".to_string(),
@@ -498,6 +507,7 @@ fn engine_fileio<Dom: MemoryDomain>(
                     size: in_file4_content.len(),
                 },
                 key: 0,
+                logical_size: 0,
             },
         ],
         total_size: set_size,

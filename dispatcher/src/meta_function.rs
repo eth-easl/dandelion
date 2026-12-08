@@ -7,9 +7,7 @@ use std::sync::Arc;
 
 /// Input set of a planner with one item per data input of the application, in application order.
 /// Each item is named after the set in the applying composition, has its position as key and holds
-/// three little endian u64: the number of items in the set, the summed size in bytes of the items
-/// whose size is known, and the number of items whose size is not yet known (IO items whose request
-/// has not completed successfully yet, which do not contribute to the summed size).
+/// the SetMetadata of the set, encoded as described there.
 pub const INPUT_METADATA_SET: &str = "__dandelion_metadata_in";
 /// Input set of a planner with one empty item per output of the application, in application order.
 /// Each item is named after the set in the applying composition and has its position as key.
@@ -17,6 +15,8 @@ pub const OUTPUT_METADATA_SET: &str = "__dandelion_metadata_out";
 /// Name of the first output set of a planner, holding one item with the source of the composition
 /// to run in place of the metafunction.
 pub const COMPOSITION_SET: &str = "composition";
+/// TODO: this is a temporary hack to allow a metafunction planner to output an arbitrary amount of sets since currently output sets must be defined before function invocation. 
+/// TODO: Allow guest metafunction planner to create arbitrary sets, which are created on the platform-side after function execution 
 /// Name of the second output set of a planner, holding the items of the additional input sets it
 /// passes to the composition. Additional input sets follow the data inputs in the composition's
 /// input sets, and their number is given by the composition. An item with the ident
@@ -29,8 +29,58 @@ pub const PLAN_INPUTS_SET: &str = "plan_inputs";
 /// '{PLAN_INPUTS_SET}' set.
 pub const PLAN_INPUT_INDEX_SEPARATOR: char = ':';
 
-/// Builds the input metadata set for the given data inputs. Only uses what the platform already
-/// knows about the sets, so remote items are not resolved.
+/// The set metadata provided to a metafunction planner per set
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SetMetadata {
+    /// Number of items in the set.
+    pub item_count: u64,
+    /// Summed size in bytes of the items whose size is already known.
+    pub known_size: u64,
+    /// Number of items whose size is not known yet: IO items whose request has not completed
+    /// successfully yet. They do not contribute to `known_size`.
+    pub unknown_size_count: u64,
+    /// Summed logical size of the items, saturating at u64::MAX. The logical size of an item is set
+    /// by the function that produced it, IO items do not have one (0).
+    pub logical_size: u64,
+}
+
+impl SetMetadata {
+    /// Size of the encoded metadata in bytes.
+    pub const ENCODED_LEN: usize = 4 * size_of::<u64>();
+
+    /// Collects the metadata of a set
+    pub fn of_set(set: &DataSet) -> Self {
+        let mut metadata = SetMetadata {
+            item_count: set.len() as u64,
+            ..Default::default()
+        };
+        for item in set.items.iter() {
+            match known_size(item) {
+                Some(size) => metadata.known_size += size as u64,
+                None => metadata.unknown_size_count += 1,
+            }
+            metadata.logical_size = metadata.logical_size.saturating_add(item.logical_size);
+        }
+        metadata
+    }
+
+    /// Encodes the fields as consecutive little endian u64 in declaration order
+    pub fn to_le_bytes(&self) -> [u8; Self::ENCODED_LEN] {
+        let fields = [
+            self.item_count,
+            self.known_size,
+            self.unknown_size_count,
+            self.logical_size,
+        ];
+        let mut bytes = [0u8; Self::ENCODED_LEN];
+        for (chunk, field) in bytes.chunks_exact_mut(size_of::<u64>()).zip(fields) {
+            chunk.copy_from_slice(&field.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+/// Builds the input metadata set for the given data inputs.
 pub fn input_metadata_set(names: &[String], sets: &[DataSet]) -> DandelionResult<DataSet> {
     DataSet::from_keyed_bytes(
         names
@@ -38,16 +88,7 @@ pub fn input_metadata_set(names: &[String], sets: &[DataSet]) -> DandelionResult
             .zip(sets)
             .enumerate()
             .map(|(key, (name, set))| {
-                let (known_size, unknown_size_count) =
-                    set.items.iter().fold((0, 0), |(known, unknown), item| {
-                        match known_size(item) {
-                            Some(size) => (known + size, unknown),
-                            None => (known, unknown + 1),
-                        }
-                    });
-                let mut data = (set.len() as u64).to_le_bytes().to_vec();
-                data.extend_from_slice(&(known_size as u64).to_le_bytes());
-                data.extend_from_slice(&(unknown_size_count as u64).to_le_bytes());
+                let data = SetMetadata::of_set(set).to_le_bytes().to_vec();
                 (name.clone(), key as u32, data)
             }),
     )
@@ -131,7 +172,7 @@ pub fn additional_sets(
             ));
         };
         set.push(match split {
-            Some((_, ident)) => DataItem::new(ident.to_string(), item.key, item.data.clone()),
+            Some((_, ident)) => item.with_ident(ident.to_string()),
             None => item.clone(),
         });
     }
@@ -214,12 +255,30 @@ mod tests {
         bytes
     }
 
-    /// Decodes an item of the input metadata set into (item count, known size, unknown size count).
-    fn read_metadata(item: &DataItem) -> (u64, u64, u64) {
+    fn read_metadata(item: &DataItem) -> SetMetadata {
         let bytes = read_bytes(item);
-        assert_eq!(bytes.len(), 24, "metadata item holds three u64");
+        assert_eq!(bytes.len(), 32, "metadata item holds four u64");
         let field = |i: usize| u64::from_le_bytes(bytes[i * 8..(i + 1) * 8].try_into().unwrap());
-        (field(0), field(1), field(2))
+        SetMetadata {
+            item_count: field(0),
+            known_size: field(1),
+            unknown_size_count: field(2),
+            logical_size: field(3),
+        }
+    }
+
+    fn set_metadata(
+        item_count: u64,
+        known_size: u64,
+        unknown_size_count: u64,
+        logical_size: u64,
+    ) -> SetMetadata {
+        SetMetadata {
+            item_count,
+            known_size,
+            unknown_size_count,
+            logical_size,
+        }
     }
 
     /// Asserts the result is an InvalidPlan error whose message contains `reason`, which tells the
@@ -255,12 +314,42 @@ mod tests {
         // 2 items -> len of 2
         // "abc" -> 3B, "defgh" -> 5B
         // 0 items of unknown size (i.e. no unresolved IoData)
-        assert_eq!(read_metadata(&metadata.items[0]), (2, 8, 0));
+        // no logical sizes set
+        assert_eq!(read_metadata(&metadata.items[0]), set_metadata(2, 8, 0, 0));
         // empty DataSet
         assert_eq!(
             read_metadata(&metadata.items[1]),
-            (0, 0, 0),
+            SetMetadata::default(),
             "empty input still described"
+        );
+    }
+
+    #[test]
+    fn input_metadata_sums_logical_sizes() {
+        let names = vec![String::from("A"), String::from("B")];
+        let a = bytes_set(&[("a0", b"abc"), ("a1", b"defgh")]);
+        let b = bytes_set(&[("b0", b"x"), ("b1", b"y")]);
+        let with_logical_sizes = |set: &DataSet, sizes: &[u64]| {
+            DataSet::from_items(Arc::new(
+                set.items
+                    .iter()
+                    .zip(sizes)
+                    .map(|(item, size)| item.clone().with_logical_size(*size))
+                    .collect(),
+            ))
+        };
+        let sets = [
+            with_logical_sizes(&a, &[3, 5]),
+            with_logical_sizes(&b, &[u64::MAX, 1]),
+        ];
+
+        let metadata = input_metadata_set(&names, &sets).unwrap();
+
+        assert_eq!(read_metadata(&metadata.items[0]), set_metadata(2, 8, 0, 8));
+        assert_eq!(
+            read_metadata(&metadata.items[1]),
+            set_metadata(2, 2, 0, u64::MAX),
+            "sum saturates instead of overflowing"
         );
     }
 
@@ -304,7 +393,8 @@ mod tests {
         // 4 items
         // "abcd" -> 4B, resolved body "0123456789" -> 10B
         // the not yet resolved and the failed IO item are of unknown size
-        assert_eq!(read_metadata(&metadata.items[0]), (4, 14, 2));
+        // IO items have no logical size
+        assert_eq!(read_metadata(&metadata.items[0]), set_metadata(4, 14, 2, 0));
     }
 
     #[test]
@@ -412,6 +502,24 @@ mod tests {
             set_contents(&sets[1]),
             owned(&[("b0", 7, b"x"), ("b1", 2, b"yz")])
         );
+    }
+
+    #[test]
+    fn additional_sets_keep_logical_size() {
+        let mut output = planner_output(&[("0:a0", 0, b"abc"), ("a1", 1, b"de")]);
+        output[1] = Arc::new(
+            output[1]
+                .iter()
+                .zip([3, 5])
+                .map(|(item, size)| item.clone().with_logical_size(size))
+                .collect(),
+        );
+
+        let sets = additional_sets(&output, 1).unwrap();
+
+        // both the item whose ident is rewritten and the one passed on unchanged keep it
+        let logical_sizes: Vec<_> = sets[0].items.iter().map(|i| i.logical_size).collect();
+        assert_eq!(logical_sizes, [3, 5]);
     }
 
     #[test]

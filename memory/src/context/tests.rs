@@ -241,6 +241,7 @@ fn transfer_item(
                 size: item_size,
             },
             key: 0,
+            logical_size: 0,
         },
     );
     assert_eq!(transfer_error, expect_result);

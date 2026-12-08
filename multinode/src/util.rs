@@ -311,6 +311,7 @@ pub(crate) fn composition_sets_to_proto(
                 ident: item.ident.clone(),
                 key: item.key,
                 data: Some(item_data_to_proto_and_ref(item.data.clone(), &mut export_local_data).0), // TODO: do we want to clone here?
+                logical_size: item.logical_size,
             })
         }
         metadata_sets.push(proto::MetadataSet {
@@ -341,6 +342,7 @@ pub(crate) fn composition_sets_to_proto_and_refs(
                 ident: item.ident.clone(),
                 key: item.key,
                 data: Some(proto_item),
+                logical_size: item.logical_size,
             });
             if let Some(remote_data) = remote_data_option {
                 remote_references.push(remote_data);
@@ -396,6 +398,7 @@ fn proto_data_sets_to_composition_sets_inner(
             .map(|protobuf_item| {
                 let data = item_data_from_proto(protobuf_item.data.unwrap(), delete_sender.clone());
                 DataItem::new(protobuf_item.ident, protobuf_item.key, data)
+                    .with_logical_size(protobuf_item.logical_size)
             })
             .collect();
         sets.push(Arc::new(items));
