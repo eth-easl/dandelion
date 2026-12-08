@@ -90,7 +90,8 @@ pub struct Page {
 
 // TODO implement as_slice or something to directly get the mutable slice of the backing page
 impl Page {
-    /// **Safety**: `backing_memory` must outlive the page and all its clones.
+    /// # Safety
+    /// `backing_memory` must outlive the page and all its clones.
     pub unsafe fn new(physical_addr: u64, backing_memory: &Memory) -> Self {
         Self {
             inner: Arc::new(PageInner {
@@ -289,7 +290,9 @@ impl Drop for KvmContext {
 
 impl KvmContext {
     /// Takes a free page, preferring the free list for `address`.
-    /// **Safety**: The page must be dropped before the last reference to this context's backing memory.
+    ///
+    /// # Safety
+    /// The page must be dropped before the last reference to this context's backing memory.
     pub unsafe fn get_page(&self, address: usize) -> DandelionResult<Page> {
         self.backing_memory.take_page(address)
     }
@@ -827,7 +830,7 @@ pub fn transfer_into(
             let source_rounded_start = source_offset.next_multiple_of(PAGE_SIZE);
             let source_rounded_end = source_rounded_start + rounded_size;
 
-            // copy front and back parts
+            // copy front part
             let mut header_bytes = 0;
             let header_length = rounded_start - destination_offset;
             while header_bytes < header_length {
@@ -838,6 +841,7 @@ pub fn transfer_into(
                 header_bytes += chunk.len();
             }
 
+            // copy back part
             let mut trailer_bytes = 0;
             let trailer_length = (destination_offset + size) - rounded_end;
             while trailer_bytes < trailer_length {
@@ -850,22 +854,24 @@ pub fn transfer_into(
                 trailer_bytes += chunk.len();
             }
 
-            let mut remapped_bytes = 0;
+            // replace the destination range, so unbacked source pages read as zero
+            let mut replaced = destination.overlay.split_off(&rounded_start);
+            destination
+                .overlay
+                .append(&mut replaced.split_off(&rounded_end));
+            drop(replaced);
             destination.overlay.extend(
                 kvm_source_context
                     .overlay
                     .range(source_rounded_start..source_rounded_end)
-                    .map(|(_, (_, page))| {
-                        let result = (
-                            rounded_start + remapped_bytes,
+                    .map(|(&source_address, (_, page))| {
+                        (
+                            source_address - source_rounded_start + rounded_start,
                             (PageType::CoW, page.clone()),
-                        );
-                        remapped_bytes += PAGE_SIZE;
-                        result
+                        )
                     }),
             );
             trace!("overlay: {:?}", destination.overlay);
-            debug_assert_eq!(rounded_size, remapped_bytes);
             return Ok(());
         }
     }
@@ -918,7 +924,7 @@ fn check_can_get_pages() {
 }
 
 #[cfg(test)]
-mod batch_tests {
+mod kvm_tests {
     use super::*;
 
     fn kvm_domain(size: usize) -> Box<KvmMemoryDomain> {
@@ -936,6 +942,8 @@ mod batch_tests {
     fn pattern(length: usize) -> Vec<u8> {
         (0..length).map(|i| (i % 251) as u8).collect()
     }
+
+    // batch tests
 
     #[test]
     fn unaligned_multi_page_write_reads_back_and_frees_all_pages() {
@@ -996,5 +1004,41 @@ mod batch_tests {
 
         drop(shared);
         assert_eq!(free_before, domain.free_pages());
+    }
+
+    // transfer tests
+
+    #[test]
+    fn remap_keeps_page_positions_across_unbacked_source_pages() {
+        let domain = kvm_domain(4 << 20);
+        let mut source = kvm_context(&domain, 1 << 20);
+        // pages 0, 2 and 3 are backed, page 1 is not
+        for page in [0, 2, 3] {
+            source
+                .write(page * PAGE_SIZE, &vec![page as u8 + 1; PAGE_SIZE])
+                .unwrap();
+        }
+        let source_size = source.context_size;
+        let source = Arc::new(Context::new(ContextType::Kvm(source), source_size));
+
+        let mut destination = kvm_context(&domain, 1 << 20);
+        // stale data under the unbacked source page must not survive the transfer
+        destination
+            .write(9 * PAGE_SIZE, &vec![0xFF_u8; PAGE_SIZE])
+            .unwrap();
+        transfer_into(&mut destination, &source, 8 * PAGE_SIZE, 0, 4 * PAGE_SIZE).unwrap();
+
+        assert!(!destination.overlay.contains_key(&(9 * PAGE_SIZE)));
+        for page in [0, 2, 3] {
+            let mut read_back = vec![0u8; PAGE_SIZE];
+            destination
+                .read((8 + page) * PAGE_SIZE, &mut read_back)
+                .unwrap();
+            assert_eq!(vec![page as u8 + 1; PAGE_SIZE], read_back);
+            assert!(matches!(
+                destination.overlay[&((8 + page) * PAGE_SIZE)].0,
+                PageType::CoW
+            ));
+        }
     }
 }
