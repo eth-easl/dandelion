@@ -32,8 +32,8 @@ extern "C" {
 struct CheriLoop {}
 
 impl EngineLoop for CheriLoop {
-    fn init(_core_id: u8) -> DandelionResult<Box<Self>> {
-        return Ok(Box::new(CheriLoop {}));
+    fn init(_core_id: u8) -> DandelionResult<Self> {
+        return Ok(CheriLoop {});
     }
 
     fn get_engine_type(&self) -> crate::machine_config::EngineType {
@@ -46,6 +46,7 @@ impl EngineLoop for CheriLoop {
         mut context: Context,
         input_sets: &[(String, Option<DataSet>)],
         output_sets: &[String],
+        _recorder: &mut Recorder,
     ) -> DandelionResult<(i32, Vec<Arc<Vec<DataItem>>>)> {
         let elf_config = match config {
             FunctionConfig::ElfConfig(conf) => conf,
@@ -126,8 +127,7 @@ impl Driver for CheriDriver {
         {
             return err_dandelion!(DandelionError::EngineResourceError);
         }
-        start_thread::<CheriLoop>(cpu_slot, queue);
-        return Ok(());
+        start_thread::<CheriLoop>(cpu_slot, queue)
     }
 
     // parses an executable,
