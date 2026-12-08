@@ -32,14 +32,20 @@ use std::{
         BTreeMap,
     },
     fmt::Debug,
+    mem::ManuallyDrop,
     num::NonZeroUsize,
     ops::Deref,
-    ptr::{self},
+    ptr::{self, NonNull},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
 };
+
+/// Most pages taken from a free list per lock acquisition.
+const POP_BATCH: usize = 32;
+/// Marks a free list as locked; shared with the guest page-fault handler.
+const QUEUE_LOCKED: u64 = u64::MAX;
 
 #[derive(Clone, Debug)]
 pub enum PageType {
@@ -49,12 +55,23 @@ pub enum PageType {
 
 struct PageInner {
     physical_addr: u64,
-    backing_memory: Arc<Memory>,
+    backing_memory: NonNull<Memory>,
+}
+
+// The backing memory is only accessed through atomics or by the page's owner.
+unsafe impl Send for PageInner {}
+unsafe impl Sync for PageInner {}
+
+impl PageInner {
+    /// Takes the physical address without returning the page to the free lists.
+    fn into_physical(self) -> u64 {
+        ManuallyDrop::new(self).physical_addr
+    }
 }
 
 impl Drop for PageInner {
     fn drop(&mut self) {
-        self.backing_memory.insert_page(self.physical_addr);
+        unsafe { self.backing_memory.as_ref() }.return_pages(&[self.physical_addr]);
     }
 }
 
@@ -73,11 +90,12 @@ pub struct Page {
 
 // TODO implement as_slice or something to directly get the mutable slice of the backing page
 impl Page {
-    pub fn new(physical_addr: u64, backing_memory: Arc<Memory>) -> Self {
+    /// **Safety**: `backing_memory` must outlive the page and all its clones.
+    pub unsafe fn new(physical_addr: u64, backing_memory: &Memory) -> Self {
         Self {
             inner: Arc::new(PageInner {
                 physical_addr,
-                backing_memory,
+                backing_memory: NonNull::from(backing_memory),
             }),
         }
     }
@@ -86,7 +104,12 @@ impl Page {
         let page_start = **self as usize;
         unsafe {
             core::slice::from_raw_parts_mut(
-                self.inner.backing_memory.slice.as_ptr().add(page_start) as *mut u64,
+                self.inner
+                    .backing_memory
+                    .as_ref()
+                    .slice
+                    .as_ptr()
+                    .add(page_start) as *mut u64,
                 PAGE_SIZE / size_of::<u64>(),
             )
         }
@@ -124,67 +147,102 @@ impl Memory {
         }
     }
 
-    /// At the mapping at the 0 address, keep the root pointer for the free page list.
-    /// This function takes a page from that list and makes it into a Page.
-    fn get_page(self: &Arc<Self>, address: usize) -> DandelionResult<Page> {
-        let u64_reference = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.slice.as_ptr() as *mut u64,
+    fn atomic_words(&self) -> &[AtomicU64] {
+        unsafe {
+            core::slice::from_raw_parts(
+                self.slice.as_ptr() as *const AtomicU64,
                 self.slice.len() / size_of::<u64>(),
             )
-        };
-        let atomic_slice = AtomicU64::from_mut_slice(u64_reference);
-        let base_base = address / PAGE_SIZE;
-        for base_address in base_base..base_base + NUM_PAGE_QUEUES {
-            let base_index = base_address % NUM_PAGE_QUEUES;
+        }
+    }
 
-            // Lock the queue by setting the value to -1
-            let root = loop {
-                let next_free = atomic_slice[base_index].swap(u64::MAX, Ordering::SeqCst);
-                if next_free != u64::MAX {
-                    break next_free;
+    /// Spins until the free list is locked and returns its root.
+    fn lock_queue(&self, queue: usize) -> u64 {
+        let root = &self.atomic_words()[queue];
+        loop {
+            let value = root.swap(QUEUE_LOCKED, Ordering::SeqCst);
+            if value != QUEUE_LOCKED {
+                return value;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn unlock_queue(&self, queue: usize, root: u64) {
+        self.atomic_words()[queue].store(root, Ordering::Release);
+    }
+
+    /// Fills `pages` with physical addresses from the free lists, starting at the list for `address`.
+    /// Either all requested pages are taken or none.
+    fn pop_pages(&self, address: usize, pages: &mut [u64]) -> DandelionResult<()> {
+        let words = self.atomic_words();
+        let first_queue = address / PAGE_SIZE;
+        let mut taken = 0;
+        for queue in (first_queue..first_queue + NUM_PAGE_QUEUES).map(|q| q % NUM_PAGE_QUEUES) {
+            while taken < pages.len() {
+                let batch_end = usize::min(pages.len(), taken + POP_BATCH);
+                let mut root = self.lock_queue(queue);
+                while taken < batch_end && root != 0 {
+                    pages[taken] = root;
+                    root = words[root as usize / size_of::<u64>()].load(Ordering::Acquire);
+                    taken += 1;
                 }
-                std::hint::spin_loop();
-            };
-
-            // have set the value to -1 and aquired a non lock value
-            if root != 0 {
-                let new_root =
-                    atomic_slice[root as usize / size_of::<u64>()].load(Ordering::SeqCst);
-                atomic_slice[base_index].store(new_root, Ordering::Release);
-                return Ok(Page::new(root, self.clone()));
-            } else {
-                // Found an empty list store back the empty signal and go to next one
-                atomic_slice[base_index].store(0, Ordering::Release);
+                self.unlock_queue(queue, root);
+                if root == 0 {
+                    break;
+                }
+            }
+            if taken == pages.len() {
+                return Ok(());
             }
         }
+        self.return_pages(&pages[..taken]);
         trace!("Dandelion error: Reached Capacity");
         err_dandelion!(DandelionError::DomainError(
             dandelion_commons::DomainError::ReachedCapacity
         ))
     }
 
-    fn insert_page(self: &Arc<Self>, physical: u64) {
-        let u64_reference = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.slice.as_ptr() as *mut u64,
-                self.slice.len() / size_of::<u64>(),
-            )
-        };
-        let atomic_slice = AtomicU64::from_mut_slice(u64_reference);
-        let base_index = (physical as usize / PAGE_SIZE) % NUM_PAGE_QUEUES;
-        // Lock the current queue
-        let root = loop {
-            let next_free = atomic_slice[base_index].swap(u64::MAX, Ordering::SeqCst);
-            if next_free != u64::MAX {
-                break next_free;
+    /// Takes a free page, preferring the free list for `address`.
+    /// The caller must drop the page before the last reference to this memory.
+    fn take_page(&self, address: usize) -> DandelionResult<Page> {
+        let mut physical = [0];
+        self.pop_pages(address, &mut physical)?;
+        Ok(unsafe { Page::new(physical[0], self) })
+    }
+
+    /// Takes `count` free pages at once, or none if there are not enough.
+    /// The caller must drop the pages before the last reference to this memory.
+    fn take_pages(&self, address: usize, count: usize) -> DandelionResult<Vec<Page>> {
+        let mut physical = vec![0; count];
+        self.pop_pages(address, &mut physical)?;
+        Ok(physical
+            .into_iter()
+            .map(|page| unsafe { Page::new(page, self) })
+            .collect())
+    }
+
+    /// Returns pages to their free lists, with one lock acquisition per list.
+    fn return_pages(&self, pages: &[u64]) {
+        let words = self.atomic_words();
+        let mut heads = [0u64; NUM_PAGE_QUEUES];
+        let mut tails = [0u64; NUM_PAGE_QUEUES];
+        for &physical in pages {
+            let queue = (physical as usize / PAGE_SIZE) % NUM_PAGE_QUEUES;
+            words[physical as usize / size_of::<u64>()].store(heads[queue], Ordering::Relaxed);
+            if heads[queue] == 0 {
+                tails[queue] = physical;
             }
-            std::hint::spin_loop();
-        };
-        // have locked, store the old root into the physical to add, then set the pyhsical as new root.
-        let physical_index = physical as usize / size_of::<u64>();
-        atomic_slice[physical_index].store(root, Ordering::Release);
-        atomic_slice[base_index].store(physical, Ordering::Release);
+            heads[queue] = physical;
+        }
+        for queue in 0..NUM_PAGE_QUEUES {
+            if heads[queue] == 0 {
+                continue;
+            }
+            let root = self.lock_queue(queue);
+            words[tails[queue] as usize / size_of::<u64>()].store(root, Ordering::Relaxed);
+            self.unlock_queue(queue, heads[queue]);
+        }
     }
 }
 
@@ -219,20 +277,29 @@ pub struct KvmContext {
 unsafe impl Sync for KvmContext {}
 unsafe impl Send for KvmContext {}
 
-impl KvmContext {
-    /// At the mapping at the 0 address, keep the root pointer for the free page list.
-    /// This function takes pages from that list and makes them into a PageRange.
-    pub fn get_page(&self, address: usize) -> DandelionResult<Page> {
-        self.backing_memory.get_page(address)
+impl Drop for KvmContext {
+    fn drop(&mut self) {
+        let free_pages: Vec<u64> = std::mem::take(&mut self.overlay)
+            .into_values()
+            .filter_map(|(_, page)| Arc::into_inner(page.inner).map(PageInner::into_physical))
+            .collect();
+        self.backing_memory.return_pages(&free_pages);
     }
+}
 
+impl KvmContext {
+    /// Takes a free page, preferring the free list for `address`.
+    /// **Safety**: The page must be dropped before the last reference to this context's backing memory.
+    pub unsafe fn get_page(&self, address: usize) -> DandelionResult<Page> {
+        self.backing_memory.take_page(address)
+    }
     /// Adds a page at the give offset
     pub fn add_page(&mut self, offset: usize) -> DandelionResult<(u64, &mut [u8])> {
         debug_assert_ne!(0, offset);
         match self.overlay.entry(offset) {
             Occupied(_) => err_dandelion!(DandelionError::InvalidWrite),
             Vacant(vacant) => {
-                let page = self.backing_memory.get_page(offset)?;
+                let page = self.backing_memory.take_page(offset)?;
                 let page_start = *page as usize;
                 vacant.insert_entry((PageType::Page, page));
                 Ok((
@@ -304,7 +371,7 @@ impl ContextTrait for KvmContext {
             };
             match self.overlay.entry(round_down_to_page(offset)) {
                 Vacant(vacant) => {
-                    let new_page = self.backing_memory.get_page(offset)?;
+                    let new_page = self.backing_memory.take_page(offset)?;
                     let page_start = *new_page as usize;
                     let page =
                         &mut self.backing_memory.get_mut_u8()[page_start..page_start + PAGE_SIZE];
@@ -318,7 +385,7 @@ impl ContextTrait for KvmContext {
                     let (page_type, page) = occupied.get_mut();
                     match page_type {
                         PageType::CoW => {
-                            let new_page = self.backing_memory.get_page(offset)?;
+                            let new_page = self.backing_memory.take_page(offset)?;
                             trace!(
                                 "root after get_page: {}",
                                 self.backing_memory.get_mut_u64()[0]
@@ -362,25 +429,27 @@ impl ContextTrait for KvmContext {
         }
 
         // handle all pages with full copy
-        // need to round to the pages that get touched
         let mut rounded_start = offset.next_multiple_of(PAGE_SIZE);
         let rounded_end = round_down_to_page(write_end);
-        // find all pages that end after the offset starts
-        // if there is overlap, need remove all the overlapping pages, and copy the parts that are not overwritten
-        let mut to_insert = Vec::new();
+        let owned_pages = self
+            .overlay
+            .range(rounded_start..rounded_end)
+            .filter(|(_, (page_type, _))| matches!(page_type, PageType::Page))
+            .count();
+        let needed_pages = (rounded_end - rounded_start) / PAGE_SIZE - owned_pages;
+        let mut new_pages = self
+            .backing_memory
+            .take_pages(rounded_start, needed_pages)?
+            .into_iter();
+        let mut to_insert = Vec::with_capacity(needed_pages);
 
         // TODO replace with cursor for easy removal / insert, as soon as it stabilizes
-        // using rounded start, should get the first page that overlaps with the current write, and care about all of them up to
-        // rounded end, which should be correctly exlucded using this range operation.
         for (&virtual_page_address, (page_type, page)) in
             self.overlay.range_mut(rounded_start..rounded_end)
         {
-            // check if the current page is already after the next write address, if so insert pages between write start and current page
-            // Don't need to check that rounded_start < write_end, since rounded_end is < write_end, and thus the virtual address also is < write_end.
+            // fill the gap before the next existing page
             while rounded_start < virtual_page_address {
-                // get new page
-                let new_page = self.backing_memory.get_page(rounded_start)?;
-                // fill page
+                let new_page = new_pages.next().expect("Should have taken enough pages");
                 let start = *new_page as usize;
                 let page = &mut self.backing_memory.get_mut_u8()[start..start + PAGE_SIZE];
                 page.copy_from_slice(&write_memory[..PAGE_SIZE]);
@@ -388,11 +457,10 @@ impl ContextTrait for KvmContext {
                 to_insert.push((rounded_start, (PageType::Page, new_page)));
                 rounded_start += PAGE_SIZE;
             }
-            // check the current page
             let page_start = match page_type {
                 PageType::Page => **page as usize,
                 PageType::CoW => {
-                    let new_page = self.backing_memory.get_page(rounded_start)?;
+                    let new_page = new_pages.next().expect("Should have taken enough pages");
                     let page_start = *new_page as usize;
                     to_insert.push((rounded_start, (PageType::Page, new_page)));
                     page_start
@@ -404,11 +472,8 @@ impl ContextTrait for KvmContext {
             rounded_start += PAGE_SIZE;
         }
 
-        // Need to fill in pages in case the last page in the overlay was before the rounded_end.
-        while rounded_start < rounded_end {
-            // get new page
-            let new_page = self.backing_memory.get_page(rounded_start)?;
-            // fill page
+        // fill the pages after the last existing page
+        for new_page in new_pages {
             let start = *new_page as usize;
             let page = &mut self.backing_memory.get_mut_u8()[start..start + PAGE_SIZE];
             page.copy_from_slice(&write_memory[..PAGE_SIZE]);
@@ -416,6 +481,7 @@ impl ContextTrait for KvmContext {
             to_insert.push((rounded_start, (PageType::Page, new_page)));
             rounded_start += PAGE_SIZE;
         }
+        debug_assert_eq!(rounded_start, rounded_end);
         // Bulk add all new pages
         self.overlay.extend(to_insert);
 
@@ -429,7 +495,7 @@ impl ContextTrait for KvmContext {
             debug_assert!(write_memory.len() < PAGE_SIZE);
             match self.overlay.entry(rounded_start) {
                 Vacant(vacant) => {
-                    let new_page = self.backing_memory.get_page(rounded_start)?;
+                    let new_page = self.backing_memory.take_page(rounded_start)?;
                     let page_start = *new_page as usize;
                     let page =
                         &mut self.backing_memory.get_mut_u8()[page_start..page_start + PAGE_SIZE];
@@ -442,7 +508,7 @@ impl ContextTrait for KvmContext {
                     match page_type {
                         PageType::CoW => {
                             let old_page_start = **page as usize;
-                            let new_page = self.backing_memory.get_page(rounded_start)?;
+                            let new_page = self.backing_memory.take_page(rounded_start)?;
                             let new_page_start = *new_page as usize;
                             self.backing_memory.get_mut_u8()
                                 [new_page_start..new_page_start + write_memory.len()]
@@ -536,17 +602,23 @@ impl KvmMemoryDomain {
     // Checks if domain has all pages that would be expected if expected full,
     // otherwise, checks that no memory is available.
     pub fn check_memory(&self) {
+        // the root page holding the list heads is never free
+        let memory_size = (self.free_pages() + 1) * PAGE_SIZE;
+        assert_eq!(self.domain_memory.slice.len(), memory_size);
+    }
+
+    /// Counts the pages in all free lists.
+    pub fn free_pages(&self) -> usize {
         let memory = self.domain_memory.get_mut_u64();
-        // account for the root page
-        let mut memory_size = PAGE_SIZE;
+        let mut free_pages = 0;
         for queue in 0..NUM_PAGE_QUEUES {
             let mut page_address = memory[queue];
             while page_address != 0 {
-                memory_size += PAGE_SIZE;
+                free_pages += 1;
                 page_address = memory[page_address as usize / size_of::<u64>()];
             }
         }
-        assert_eq!(std::mem::size_of_val(memory), memory_size);
+        free_pages
     }
 }
 
@@ -830,7 +902,7 @@ fn check_can_get_pages() {
     let expected_number_pages = size / PAGE_SIZE - 1;
     let mut pages = Vec::with_capacity(expected_number_pages);
     for _ in 0..expected_number_pages {
-        pages.push(kvm_context.get_page(0).unwrap())
+        pages.push(unsafe { kvm_context.get_page(0) }.unwrap())
     }
     drop(pages);
 
@@ -840,7 +912,89 @@ fn check_can_get_pages() {
     let mut pages = Vec::with_capacity(expected_number_pages);
     for _ in 0..expected_number_pages {
         // use different offset to check it does not only work with the initial one
-        pages.push(kvm_context.get_page(3 * PAGE_SIZE).unwrap())
+        pages.push(unsafe { kvm_context.get_page(3 * PAGE_SIZE) }.unwrap())
     }
     drop(pages);
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn kvm_domain(size: usize) -> Box<KvmMemoryDomain> {
+        let domain = KvmMemoryDomain::init(MemoryResource::Anonymous { size }).unwrap();
+        unsafe { Box::from_raw(Box::into_raw(domain) as *mut KvmMemoryDomain) }
+    }
+
+    fn kvm_context(domain: &KvmMemoryDomain, size: usize) -> Box<KvmContext> {
+        match domain.acquire_context(size).unwrap().context {
+            ContextType::Kvm(kvm) => kvm,
+            _ => panic!("Should get a kvm context"),
+        }
+    }
+
+    fn pattern(length: usize) -> Vec<u8> {
+        (0..length).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn unaligned_multi_page_write_reads_back_and_frees_all_pages() {
+        let domain = kvm_domain(4 << 20);
+        let free_before = domain.free_pages();
+        let mut context = kvm_context(&domain, 1 << 20);
+
+        let data = pattern(37 * PAGE_SIZE + 123);
+        context.write(PAGE_SIZE + 17, &data).unwrap();
+        // overwrite part of it to reuse owned pages
+        let overwrite = vec![0xAB_u8; 5 * PAGE_SIZE];
+        context.write(3 * PAGE_SIZE + 5, &overwrite).unwrap();
+
+        let mut expected = data.clone();
+        expected[2 * PAGE_SIZE - 12..7 * PAGE_SIZE - 12].copy_from_slice(&overwrite);
+        let mut read_back = vec![0u8; data.len()];
+        context.read(PAGE_SIZE + 17, &mut read_back).unwrap();
+        assert_eq!(expected, read_back);
+
+        drop(context);
+        assert_eq!(free_before, domain.free_pages());
+        domain.check_memory();
+    }
+
+    #[test]
+    fn failed_write_returns_taken_pages() {
+        let domain = kvm_domain(2 << 20);
+        let free_before = domain.free_pages();
+        let mut context = kvm_context(&domain, 2 << 20);
+
+        // the root page is never free, so this needs one page more than there is
+        let data = pattern(2 << 20);
+        assert!(context.write(0, &data).is_err());
+        assert!(context.overlay.is_empty());
+
+        drop(context);
+        assert_eq!(free_before, domain.free_pages());
+    }
+
+    #[test]
+    fn shared_pages_are_freed_by_last_context() {
+        let domain = kvm_domain(4 << 20);
+        let free_before = domain.free_pages();
+        let mut context = kvm_context(&domain, 1 << 20);
+
+        let data = pattern(16 * PAGE_SIZE);
+        context.write(0, &data).unwrap();
+        let shared = context.get_subcontext(&Position {
+            offset: 0,
+            size: data.len(),
+        });
+
+        drop(context);
+        assert_eq!(free_before - 16, domain.free_pages());
+        let mut read_back = vec![0u8; data.len()];
+        shared.read(0, &mut read_back).unwrap();
+        assert_eq!(data, read_back);
+
+        drop(shared);
+        assert_eq!(free_before, domain.free_pages());
+    }
 }
