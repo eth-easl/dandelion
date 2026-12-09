@@ -196,6 +196,7 @@ impl Future for IoWaitFuture<'_> {
     type Output = (WorkToDo, Debt, Option<usize>);
 
     fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        let has_remote_nodes = self.work_queue.has_remote_nodes();
         let mut lock_guard = self.work_queue.inner.lock().unwrap();
         trace!(
             "Io trying to take task with {} in queue",
@@ -220,6 +221,7 @@ impl Future for IoWaitFuture<'_> {
                             active_fetch_count,
                             local_cores,
                             idle_compute_cores,
+                            has_remote_nodes,
                         ),
                         _ => true,
                     }
@@ -434,6 +436,7 @@ impl WorkQueue {
             return;
         }
         let PreparedElements { compute, io } = elements;
+        let has_remote_nodes = self.has_remote_nodes();
         let mut queue_guard = self.inner.lock().unwrap();
         if had_fetching {
             queue_guard.prefetching_in_progress -= 1;
@@ -476,6 +479,7 @@ impl WorkQueue {
                         already_fetching,
                         local_cores,
                         idle_compute_cores,
+                        has_remote_nodes,
                     ),
                     _ => true,
                 })
@@ -583,6 +587,11 @@ impl WorkQueue {
     /// Removes the offload channel for a remote node, e.g. when it has disconnected.
     pub fn remove_remote_channel(&self, node_id: u64) {
         self.remote_nodes.lock().unwrap().remove(&node_id);
+    }
+
+    /// Remote nodes connected to this queue can take work from it.
+    fn has_remote_nodes(&self) -> bool {
+        !self.remote_nodes.lock().unwrap().is_empty()
     }
 
     /// Put work back into queue after trying to offload without success.
