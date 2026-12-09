@@ -4,6 +4,7 @@ use dandelion_commons::{
     err_dandelion, try_with_capacity, DandelionError, DandelionResult, MultinodeError,
     SystemFunction,
 };
+use memory::context::MemoryDomain;
 use memory::data::{DataItem, DataSet, IoData, Position, RemoteData};
 use memory::Context;
 use std::{
@@ -145,6 +146,17 @@ pub fn get_remote_data_client() -> DandelionResult<Arc<dyn RemoteDataClient>> {
             )))
         }
     }
+}
+
+static IO_BODY_DOMAIN: OnceLock<Arc<Box<dyn MemoryDomain>>> = OnceLock::new();
+
+/// Sets the domain HTTP response bodies are written into (only once).
+pub fn set_io_body_domain(domain: Arc<Box<dyn MemoryDomain>>) {
+    let _ = IO_BODY_DOMAIN.set(domain);
+}
+
+pub fn io_body_domain() -> Option<&'static Arc<Box<dyn MemoryDomain>>> {
+    IO_BODY_DOMAIN.get()
 }
 
 #[cfg(test)]

@@ -224,3 +224,100 @@ mod reqwest_io {
     // use memory::context::mmap::MmapMemoryDomain as domain;
     driverTests!(reqwest_io; EngineType::System; ComputeResource::CPU(1));
 }
+
+#[cfg(feature = "kvm")]
+mod kvm_body_domain {
+    use crate::{function_driver::system_driver::reqwest::http_request, Position};
+    use memory::context::{
+        kvm::{KvmMemoryDomain, PageType, PAGE_SIZE},
+        read_only::ReadOnlyContext,
+        transfer_memory, Context, ContextTrait, ContextType, MemoryDomain, MemoryResource,
+    };
+    use std::sync::Arc;
+
+    const PATTERN_SIZE: usize = 100_003;
+
+    fn fetch_pattern(port: u16, domain: &dyn MemoryDomain) -> Arc<Context> {
+        let request = format!("GET http://127.0.0.1:{}/get_pattern HTTP/1.1", port).into_bytes();
+        let request_size = request.len();
+        let request_context =
+            Arc::new(ReadOnlyContext::from_boxed(request.into_boxed_slice()).unwrap());
+        let mut contexts = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(http_request(
+                &reqwest::Client::new(),
+                Position {
+                    offset: 0,
+                    size: request_size,
+                },
+                request_context,
+                Some(domain),
+            ))
+            .unwrap();
+        contexts.pop().unwrap()
+    }
+
+    fn expected_pattern() -> Vec<u8> {
+        (0..PATTERN_SIZE).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test_log::test]
+    fn test_http_body_in_kvm_domain() {
+        let port = 9003;
+        let _server = super::HttpServer::start(port);
+        let domain = KvmMemoryDomain::init(MemoryResource::Anonymous { size: 16 << 20 }).unwrap();
+        let body = &fetch_pattern(port, domain.as_ref());
+
+        let expected = expected_pattern();
+        assert!(matches!(body.context, ContextType::Kvm(_)));
+        assert_eq!(PATTERN_SIZE, body.size());
+        let mut read_back = vec![0u8; PATTERN_SIZE];
+        body.read(0, &mut read_back).unwrap();
+        assert_eq!(expected, read_back);
+
+        // full pages are remapped into the function context, the tail is copied
+        let mut function_context = domain.acquire_context(1 << 20).unwrap();
+        let destination_offset = 4 * PAGE_SIZE;
+        transfer_memory(
+            &mut function_context,
+            body,
+            destination_offset,
+            0,
+            PATTERN_SIZE,
+        )
+        .unwrap();
+        let ContextType::Kvm(kvm_context) = &function_context.context else {
+            panic!("Should get a kvm context");
+        };
+        let remapped_pages = kvm_context
+            .overlay
+            .values()
+            .filter(|(page_type, _)| matches!(page_type, PageType::CoW))
+            .count();
+        assert_eq!(PATTERN_SIZE / PAGE_SIZE, remapped_pages);
+        let mut read_back = vec![0u8; PATTERN_SIZE];
+        function_context
+            .read(destination_offset, &mut read_back)
+            .unwrap();
+        assert_eq!(expected, read_back);
+    }
+
+    // TODO: check if we actually want this
+    #[test_log::test]
+    fn test_http_body_falls_back_to_heap_when_domain_is_full() {
+        let port = 9004;
+        let _server = super::HttpServer::start(port);
+        let domain = KvmMemoryDomain::init(MemoryResource::Anonymous { size: 2 << 20 }).unwrap();
+        // leave 10 free pages, fewer than the body needs
+        let mut filler = domain.acquire_context(2 << 20).unwrap();
+        filler.write(0, &vec![0u8; (511 - 10) * PAGE_SIZE]).unwrap();
+
+        let body = fetch_pattern(port, domain.as_ref());
+        assert!(matches!(body.context, ContextType::Bytes(_)));
+        let mut read_back = vec![0u8; PATTERN_SIZE];
+        body.read(0, &mut read_back).unwrap();
+        assert_eq!(expected_pattern(), read_back);
+    }
+}

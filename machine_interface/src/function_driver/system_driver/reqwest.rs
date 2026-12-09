@@ -1,7 +1,7 @@
 use crate::{
     function_driver::{
         functions::{Function, FunctionConfig},
-        system_driver::{get_remote_data_client, IoData, SystemFunction},
+        system_driver::{get_remote_data_client, io_body_domain, IoData, SystemFunction},
         ComputeResource, Driver, EngineWorkQueue, WorkDone, WorkToDo,
     },
     promise::Debt,
@@ -16,14 +16,14 @@ use http::{version::Version as HttpVersion, HeaderName, HeaderValue, Method as H
 use log::{debug, error, trace, warn};
 use memcache::Client as MemcachedClient;
 use memory::{
-    context::{bytes::BytesContext, read_only::ReadOnlyContext, ContextTrait},
+    context::{bytes::BytesContext, read_only::ReadOnlyContext, ContextTrait, MemoryDomain},
     DataSet, ItemData,
 };
 use memory::{data::LocalData, Context, DataItem};
-use reqwest::{header::HeaderMap, Client as HttpClient};
+use reqwest::{header::HeaderMap, Client as HttpClient, Response};
 use std::{
     collections::{btree_map::Entry, BTreeMap},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Once, OnceLock},
 };
 use tokio::{
     spawn,
@@ -247,10 +247,82 @@ fn parse_request<RequestType: Request>(
     RequestType::from_raw(request_buffer)
 }
 
-async fn http_request(
+// TODO: still need to check if we actually want this
+static DOMAIN_FULL_WARNING: Once = Once::new();
+
+/// Writes a body of known length into a context from `domain`, frame by frame.
+/// TODO: Falls back to a heap buffer if the domain cannot hold the body.
+async fn read_body_into_domain(
+    response: &mut Response,
+    length: usize,
+    domain: &dyn MemoryDomain,
+) -> DandelionResult<Context> {
+    let mut domain_context = domain.acquire_context(length).ok();
+    let mut heap_body = Vec::new();
+    let mut written = 0;
+    while let Some(frame) = response
+        .chunk()
+        .await
+        .or(err_dandelion!(DandelionError::SystemFuncResponseError))?
+    {
+        if written + frame.len() > length {
+            return err_dandelion!(DandelionError::SystemFuncResponseError);
+        }
+        if let Some(context) = domain_context.as_mut() {
+            match context.write(written, &frame) {
+                Ok(()) => {
+                    written += frame.len();
+                    continue;
+                }
+                Err(err) => {
+                    DOMAIN_FULL_WARNING.call_once(|| {
+                        warn!("IO body domain is full, using heap buffers: {:?}", err)
+                    });
+                    heap_body = vec![0; written];
+                    context.read(0, &mut heap_body)?;
+                    heap_body.reserve(length - written);
+                    domain_context = None;
+                }
+            }
+        }
+        heap_body.extend_from_slice(&frame);
+        written += frame.len();
+    }
+    if written != length {
+        return err_dandelion!(DandelionError::SystemFuncResponseError);
+    }
+    Ok(match domain_context {
+        Some(context) => context,
+        None => BytesContext::create_context(vec![Bytes::from(heap_body)], length),
+    })
+}
+
+/// Keeps the frames as they arrive and puts them into a `BytesContext`.
+async fn read_body_into_bytes_ctx(
+    response: &mut Response,
+    content_length: Option<usize>,
+) -> DandelionResult<Context> {
+    let mut body_length = 0;
+    let mut body = Vec::new();
+    while let Some(frame) = response
+        .chunk()
+        .await
+        .or(err_dandelion!(DandelionError::SystemFuncResponseError))?
+    {
+        body_length += frame.len();
+        body.push(frame);
+    }
+    if content_length.is_some_and(|length| length != body_length) {
+        return err_dandelion!(DandelionError::SystemFuncResponseError);
+    }
+    Ok(BytesContext::create_context(body, body_length))
+}
+
+pub(crate) async fn http_request(
     client: &HttpClient,
     position: Position,
     context: Arc<Context>,
+    body_domain: Option<&dyn MemoryDomain>,
 ) -> DandelionResult<Vec<Arc<Context>>> {
     let HttpRequest {
         method,
@@ -304,32 +376,18 @@ async fn http_request(
         preamble.push_str(&format!("{}:{}\n", key, value.to_str().unwrap()));
     }
 
-    let mut body_length = 0;
-    let mut body = Vec::new();
-    loop {
-        match response.chunk().await {
-            Ok(Some(frame)) => {
-                body_length += frame.len();
-                body.push(frame)
-            }
-            Ok(None) => break,
-            Err(_) => return err_dandelion!(DandelionError::SystemFuncResponseError),
+    let body_context = match (content_length, body_domain) {
+        (Some(length), Some(domain)) => {
+            read_body_into_domain(&mut response, length, domain).await?
         }
-    }
-
-    if let Some(content_len) = content_length {
-        if content_len != body_length {
-            return err_dandelion!(DandelionError::SystemFuncResponseError);
-        }
-    }
+        _ => read_body_into_bytes_ctx(&mut response, content_length).await?,
+    };
 
     let header_context = Arc::new(ReadOnlyContext::from_boxed(
         preamble.into_bytes().into_boxed_slice(),
     )?);
 
-    let body_context = Arc::new(BytesContext::create_context(body, body_length));
-
-    Ok(vec![header_context, body_context])
+    Ok(vec![header_context, Arc::new(body_context)])
 }
 
 async fn memcached_request(
@@ -439,7 +497,10 @@ pub(crate) async fn resolve_io_item(
                 }
             };
             match init_io.function {
-                SystemFunction::HTTP => http_request(client, input.pos, input.ctx).await,
+                SystemFunction::HTTP => {
+                    let body_domain = io_body_domain().map(|domain| domain.as_ref().as_ref());
+                    http_request(client, input.pos, input.ctx, body_domain).await
+                }
                 SystemFunction::MEMCACHED => memcached_request(input.pos, input.ctx).await,
             }
         })
