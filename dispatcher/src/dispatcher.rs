@@ -109,19 +109,16 @@ impl<'a> Executor for CompositionExecutor<'a> {
                 for input in inv_input_iter {
                     let recorder =
                         self.new_child_recorder(&function_id, composition_idx, input.len());
-                    let handle = tokio::spawn(async move {
-                        recorder.set_timestamp_now(Timestamp::EngineStart);
-                        let result =
-                            machine_interface::function_driver::system_driver::convert_to_references(
-                                sys_function,
-                                input,
-                            );
-                        recorder.set_timestamp_now(Timestamp::EngineEnd);
-                        recorder.set_timestamp_now(Timestamp::FutureReturn);
-                        result
-                    });
+                    recorder.set_timestamp_now(Timestamp::EngineStart);
+                    let result =
+                        machine_interface::function_driver::system_driver::convert_to_references(
+                            sys_function,
+                            input,
+                        );
+                    recorder.set_timestamp_now(Timestamp::EngineEnd);
+                    recorder.set_timestamp_now(Timestamp::FutureReturn);
                     self.awaited.push(Box::pin(async move {
-                        handle.await.unwrap().map(|items| (composition_idx, items))
+                        result.map(|items| (composition_idx, items))
                     }));
                 }
             }

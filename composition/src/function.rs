@@ -236,18 +236,25 @@ impl Function {
 
         inner.num_outstanding += num_created;
         inner.all_started = complete;
+        // each invocation holds its own inputs, so the data can be freed as invocations finish
+        let released_inputs = if complete {
+            mem::take(&mut inner.inputs)
+        } else {
+            Vec::new()
+        };
 
         if complete && num_created == 0 {
             // If this function ever created invocations it became non-blocking after which the
             // push_streaming_item function is called instead of this one. Therefore, we can
             // assume that if no invocations were created there are also no outstanding invocations.
-            inner.inputs.clear();
             let empty_items = Arc::new(vec![]);
             for out_set in inner.outputs.iter().flatten() {
                 out_set.push_items(empty_items.clone(), complete, any_sharding_mode, exec);
             }
             inner.outputs.clear()
         }
+        drop(inner);
+        drop(released_inputs); // this may take some time (freeing memory) so release lock first
     }
 
     /// Assumes this is only called once with `complete = true` for each set feeding the input.
@@ -351,8 +358,12 @@ impl Function {
                     .is_none_or(|input| idx == set_idx || input.set.is_complete())
             });
 
+            let released_inputs = if inner.all_started {
+                mem::take(&mut inner.inputs)
+            } else {
+                Vec::new()
+            };
             if inner.all_started && inner.num_outstanding == 0 {
-                inner.inputs.clear();
                 let empty_items = Arc::new(vec![]);
                 for out_set in inner.outputs.iter().flatten() {
                     out_set.push_items(
@@ -364,6 +375,8 @@ impl Function {
                 }
                 inner.outputs.clear()
             }
+            drop(inner);
+            drop(released_inputs); // this may take some time (freeing memory) so release lock first
         }
     }
 
@@ -418,9 +431,6 @@ impl Function {
 
         inner.num_outstanding -= 1;
         let complete = inner.all_started && inner.num_outstanding == 0;
-        if complete {
-            inner.inputs.clear();
-        }
 
         if sets.is_empty() {
             let empty_items = Arc::new(vec![]);
@@ -627,6 +637,58 @@ mod tests {
 
         assert!(function.is_complete());
         assert_eq!(output_set.get_set().items.len(), 1);
+    }
+
+    #[test]
+    fn inputs_are_released_once_all_invocations_are_created() {
+        let input_set = Arc::new(CompositionSet::new());
+        let function = Arc::new(Function::new(
+            0,
+            fid("F"),
+            &[
+                Some((Sharding::Each, false, 1)),
+                Some((Sharding::All, false, 1)),
+            ],
+            vec![0, 1].into(),
+            vec![None],
+            vec![0, 0],
+        ));
+        let all_set = Arc::new(CompositionSet::new());
+        input_set.add_non_blocking_consumer(function.clone(), 0);
+        all_set.add_blocking_consumer(function.clone(), 1, false);
+
+        let context = test_context();
+        let shared_items = Arc::new(
+            (0..3)
+                .map(|key| {
+                    DataItem::new_local(
+                        format!("item-{key}"),
+                        key,
+                        LocalData {
+                            ctx: context.clone(),
+                            pos: Position { offset: 0, size: 0 },
+                        },
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let mut invocations = Vec::new();
+        input_set.push_items(
+            shared_items,
+            true,
+            &AnyShardingMode::MaxSharding,
+            &mut invocations,
+        );
+        invocations.extend(push(&all_set, &[10], true));
+        assert_eq!(invocations.len(), 3);
+
+        drop(invocations);
+        assert!(!function.is_complete());
+        assert_eq!(
+            1,
+            Arc::strong_count(&context),
+            "only the invocations should hold the inputs"
+        );
     }
 
     #[test]
