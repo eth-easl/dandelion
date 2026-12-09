@@ -14,6 +14,10 @@ use crate::data::Position;
 use dandelion_commons::{err_dandelion, DandelionError, DandelionResult};
 use std::sync::Arc;
 
+/// Items aligned to this (the alignment of `max_align_t`) may keep their alignment when remapped.
+#[cfg(feature = "kvm")]
+const MIN_REMAP_ALIGNMENT: usize = 16;
+
 // TODO: check if we can get rid of these, since occupation is managed separateyl and data items are also separate now
 #[derive(Clone, Debug)]
 pub struct ContextDataItem {
@@ -368,7 +372,7 @@ pub fn transfer_data_item(
                 && source_item
                     .data
                     .offset
-                    .is_multiple_of(destination_allignment) =>
+                    .is_multiple_of(destination_allignment.min(MIN_REMAP_ALIGNMENT)) =>
         {
             let (index, start_address) = kvm::get_transfer_offset(
                 &destination.occupation,
