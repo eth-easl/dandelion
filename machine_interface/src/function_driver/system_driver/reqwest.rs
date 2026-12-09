@@ -630,7 +630,11 @@ pub static CONCURRENCY_LIMIT: OnceLock<usize> = OnceLock::new();
 
 async fn engine_loop(queue: impl EngineWorkQueue + Clone + Send + 'static) -> Debt {
     log::debug!("Reqwest engine Init");
-    let http_client = HttpClient::new();
+    // use rustls-tls to remove zero-filling hyper's whole read buffer before every TLS read
+    let http_client = HttpClient::builder()
+        .tls_backend_rustls()
+        .build()
+        .expect("Should be able to build the HTTP client");
 
     let concurrency_limit = CONCURRENCY_LIMIT.get_or_init(|| DEFAULT_CONCURRENCY_LIMIT);
     let semaphore = Arc::new(Semaphore::new(*concurrency_limit));
