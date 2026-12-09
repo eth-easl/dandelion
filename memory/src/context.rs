@@ -15,8 +15,7 @@ use dandelion_commons::{err_dandelion, DandelionError, DandelionResult};
 use std::sync::Arc;
 
 /// Items aligned to this (the alignment of `max_align_t`) may keep their alignment when remapped.
-#[cfg(feature = "kvm")]
-const MIN_REMAP_ALIGNMENT: usize = 16;
+pub const MIN_REMAP_ALIGNMENT: usize = 16;
 
 // TODO: check if we can get rid of these, since occupation is managed separateyl and data items are also separate now
 #[derive(Clone, Debug)]

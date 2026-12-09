@@ -7,7 +7,9 @@ use hyper::{
     Method, Request, Response, StatusCode,
 };
 use log::{debug, error, trace, warn};
-use machine_interface::function_driver::system_driver::RemoteDataClient;
+use machine_interface::function_driver::system_driver::{
+    io_body_domain, reqwest::read_items_into_domain, RemoteDataClient,
+};
 use memory::{
     context::{bytes::BytesContext, read_only::ReadOnlyContext, ContextTrait},
     Context, DataItem, ItemData, LocalData, Position, RemoteData,
@@ -266,6 +268,47 @@ impl ExportRegistry {
     }
 }
 
+/// Reads a body holding items of the given sizes.
+async fn read_items(
+    mut response: reqwest::Response,
+    item_sizes: &[usize],
+) -> DandelionResult<(Arc<Context>, Vec<Position>)> {
+    // read items directly into domain if there is one
+    if let Some(domain) = io_body_domain() {
+        let (context, positions) =
+            read_items_into_domain(&mut response, item_sizes, domain.as_ref().as_ref()).await?;
+        return Ok((Arc::new(context), positions));
+    }
+
+    // fallback: read items into BytesContext
+    let mut size = 0;
+    let mut body = Vec::new();
+    while let Some(frame) = response
+        .chunk()
+        .await
+        .or(err_dandelion!(DandelionError::SystemFuncResponseError))?
+    {
+        size += frame.len();
+        body.push(frame);
+    }
+    let mut offset = 0;
+    let mut positions = Vec::with_capacity(item_sizes.len());
+    for &item_size in item_sizes {
+        positions.push(Position {
+            offset,
+            size: item_size,
+        });
+        offset += item_size;
+    }
+    if offset != size {
+        return err_dandelion!(DandelionError::SystemFuncResponseError);
+    }
+    Ok((
+        Arc::new(BytesContext::create_context(body, size)),
+        positions,
+    ))
+}
+
 pub struct HttpRemoteDataClient {
     node_map: BTreeMap<u64, String>,
     local_registry: ExportRegistry,
@@ -317,7 +360,7 @@ impl RemoteDataClient for HttpRemoteDataClient {
 
             let mut url = self.remote_data_url(data.node_id)?;
             url.push_str(&format!("{}", data.data_id));
-            let mut response = self.client.get(url).send().await.map_err(|err| {
+            let response = self.client.get(url).send().await.map_err(|err| {
                 dandelion_err!(DandelionError::Multinode(MultinodeError::ConnectionFailed(
                     err.to_string(),
                 )))
@@ -327,25 +370,11 @@ impl RemoteDataClient for HttpRemoteDataClient {
                     response.status().to_string(),
                 )));
             }
-            let mut size = 0;
-            let mut body = Vec::new();
-            loop {
-                match response.chunk().await {
-                    Ok(Some(frame)) => {
-                        size += frame.len();
-                        body.push(frame)
-                    }
-                    Ok(None) => break,
-                    Err(_) => return err_dandelion!(DandelionError::SystemFuncResponseError),
-                }
-            }
+            let (context, positions) = read_items(response, &[data.size]).await?;
             trace!("Finished resolving remote data");
             // make sure data is only dropped once we have resolved it
             drop(data);
-            Ok((
-                Arc::new(BytesContext::create_context(body, size)),
-                Position { offset: 0, size },
-            ))
+            Ok((context, positions[0]))
         })
     }
 
@@ -373,67 +402,45 @@ impl RemoteDataClient for HttpRemoteDataClient {
 
             // for multi item we use the /data/ url without any item id
             let url = self.remote_data_url(node_id)?;
-            let mut response =
-                self.client
-                    .get(url)
-                    .body(body_data)
-                    .send()
-                    .await
-                    .map_err(|err| {
-                        dandelion_err!(DandelionError::Multinode(MultinodeError::ConnectionFailed(
-                            err.to_string(),
-                        )))
-                    })?;
+            let response = self
+                .client
+                .get(url)
+                .body(body_data)
+                .send()
+                .await
+                .map_err(|err| {
+                    dandelion_err!(DandelionError::Multinode(MultinodeError::ConnectionFailed(
+                        err.to_string(),
+                    )))
+                })?;
             if !response.status().is_success() {
                 return err_dandelion!(DandelionError::Multinode(MultinodeError::RequestFailed(
                     response.status().to_string(),
                 )));
             }
 
-            let mut size = 0;
-            let mut body = Vec::new();
-            loop {
-                match response.chunk().await {
-                    Ok(Some(frame)) => {
-                        size += frame.len();
-                        body.push(frame)
-                    }
-                    Ok(None) => break,
-                    Err(_) => return err_dandelion!(DandelionError::SystemFuncResponseError),
-                }
-            }
+            // assumes that returned items have the same ordering as they were requested in
+            let item_sizes: Vec<usize> = remote_items.iter().map(|item| item.size).collect();
+            let (context, positions) = read_items(response, &item_sizes).await?;
             trace!("Finished resolving remote data");
             // the remote items are borrowed from the caller, which drops them only after the
             // data has been resolved
             drop(remote_items);
 
-            let context = Arc::new(BytesContext::create_context(body, size));
-
-            // assumes the remote items sizes are correct
-            // also assumes that returned items have the same ordering as they were requested in
-            let mut offset = 0;
-            let mut resolved_items = Vec::with_capacity(metadata.len());
-            for (set_index, item) in metadata {
-                let item_size = item.size();
-                resolved_items.push((
-                    *set_index,
-                    DataItem::new_local(
-                        item.ident.clone(),
-                        item.key,
-                        LocalData {
-                            ctx: context.clone(),
-                            pos: Position {
-                                offset,
-                                size: item_size,
-                            },
-                        },
-                    ),
-                ));
-                offset += item_size;
-            }
-            // after creating all items, the total offset should be equal to the total amount of data that was received
-            assert_eq!(size, offset);
-
+            let resolved_items = metadata
+                .iter()
+                .zip(positions)
+                .map(|((set_index, item), pos)| {
+                    let local = LocalData {
+                        ctx: context.clone(),
+                        pos,
+                    };
+                    (
+                        *set_index,
+                        DataItem::new_local(item.ident.clone(), item.key, local),
+                    )
+                })
+                .collect();
             Ok(resolved_items)
         })
     }
@@ -624,5 +631,93 @@ pub async fn service_loop(port: u16, export_registry: ExportRegistry) {
             _ = sigint_stream.recv() => return,
             _ = sigquit_stream.recv() => return,
         }
+    }
+}
+
+#[cfg(all(test, feature = "kvm"))]
+mod tests {
+    use super::*;
+    use machine_interface::function_driver::system_driver::set_io_body_domain;
+    use memory::context::{
+        kvm::{KvmMemoryDomain, PAGE_SIZE},
+        ContextType, MemoryDomain, MemoryResource, MIN_REMAP_ALIGNMENT,
+    };
+    use std::{net::TcpStream, thread, time::Duration};
+
+    const ITEM_SIZES: [usize; 4] = [3 * PAGE_SIZE + 5, 7, 0, 5 * PAGE_SIZE + 1];
+
+    fn source_data() -> Vec<u8> {
+        (0..ITEM_SIZES.iter().sum::<usize>())
+            .map(|i| (i % 251) as u8)
+            .collect()
+    }
+
+    /// Exports `ITEM_SIZES` items on `port` and fetches them in one request.
+    fn fetch_items(port: u16) -> Vec<(usize, DataItem)> {
+        let _ = CONCURRENCY_LIMIT.set(4);
+        let source =
+            Arc::new(ReadOnlyContext::from_boxed(source_data().into_boxed_slice()).unwrap());
+        let registry = ExportRegistry::new(1);
+        let mut offset = 0;
+        let metadata: Vec<_> = ITEM_SIZES
+            .iter()
+            .enumerate()
+            .map(|(index, &size)| {
+                let pos = Position { offset, size };
+                offset += size;
+                let local = LocalData {
+                    ctx: source.clone(),
+                    pos,
+                };
+                let remote = registry.insert_function(local, None);
+                let item = DataItem::new(String::new(), index as u32, ItemData::Remote(remote));
+                (index, item)
+            })
+            .collect();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.spawn(service_loop(port, registry));
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let client = HttpRemoteDataClient::new(
+            BTreeMap::from([(1, format!("127.0.0.1:{}", port))]),
+            ExportRegistry::new(0),
+        );
+        runtime
+            .block_on(client.resolve_multiple_data(&metadata))
+            .unwrap()
+    }
+
+    fn check_items(resolved: &[(usize, DataItem)], is_kvm: bool) {
+        let source = source_data();
+        let mut source_offset = 0;
+        for ((set_index, item), size) in resolved.iter().zip(ITEM_SIZES) {
+            let local = item.local_ref().unwrap();
+            assert_eq!(*set_index, item.key as usize);
+            assert_eq!(is_kvm, matches!(local.ctx.context, ContextType::Kvm(_)));
+            assert_eq!(0, local.pos.offset % MIN_REMAP_ALIGNMENT);
+            assert_eq!(size, local.pos.size);
+            let mut read_back = vec![0u8; size];
+            local.ctx.read(local.pos.offset, &mut read_back).unwrap();
+            assert_eq!(&source[source_offset..source_offset + size], read_back);
+            source_offset += size;
+        }
+        assert_eq!(ITEM_SIZES.len(), resolved.len());
+    }
+
+    #[test_log::test]
+    fn remote_items_are_fetched_into_io_body_domain() {
+        let domain = KvmMemoryDomain::init(MemoryResource::Anonymous { size: 2 << 20 }).unwrap();
+        set_io_body_domain(Arc::new(domain));
+        check_items(&fetch_items(9110), true);
+
+        // leave 4 free pages, fewer than the items need
+        let mut filler = io_body_domain().unwrap().acquire_context(2 << 20).unwrap();
+        filler.write(0, &vec![0u8; (511 - 4) * PAGE_SIZE]).unwrap();
+        check_items(&fetch_items(9111), false);
     }
 }
