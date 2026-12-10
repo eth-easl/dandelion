@@ -276,9 +276,6 @@ impl IoReferencePolicy for RecoverableIo {
 }
 
 /// Currently assumes the HTTP_INPUT_SETS and HTTP_OUTPUT_SETS
-/// Converts a system-function invocation into lazy output references. Both output references for
-/// an input item share one `OnceCell`, so resolving either header or body executes the operation
-/// once locally. The policy type selects the reference representation at compile time.
 pub fn convert_to_references<P: IoReferencePolicy>(
     function: SystemFunction,
     mut inputs: Vec<Option<CompositionSet>>,

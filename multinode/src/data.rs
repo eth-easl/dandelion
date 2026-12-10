@@ -275,22 +275,46 @@ struct IoNodeSession {
     expired: bool,
 }
 
+/// Formats an I/O identity for `EO-AUDIT` log lines. The exactly-once dedup benchmark
+/// (benchmarks/io-dedup) joins these lines with the requests its counter service received.
+#[cfg(feature = "exactly-once")]
+fn audit_io_id(id: &IoRequestId) -> String {
+    format!(
+        "run={} path={} item={}",
+        id.run_id, id.io_path, id.request_item_index
+    )
+}
+
+#[cfg(feature = "exactly-once")]
+fn audit_claim(claim_id: IoClaimId) -> String {
+    format!("{}:{}", claim_id.owner_incarnation, claim_id.sequence)
+}
+
 /// Retries and removes the running claims held by `node_id` whose incarnation matches.
 #[cfg(feature = "exactly-once")]
 fn release_running_io_claims(
     io_resolutions: &mut HashMap<IoRequestId, IoResolutionState>,
     node_id: u64,
+    reason: &str,
     mut matches_incarnation: impl FnMut(u64) -> bool,
 ) {
-    io_resolutions.retain(|_, state| {
+    io_resolutions.retain(|id, state| {
         if let IoResolutionState::Running {
+            claim_id,
             node_id: running_node_id,
             incarnation,
             result,
-            ..
         } = state
         {
             if *running_node_id == node_id && matches_incarnation(*incarnation) {
+                log::info!(
+                    "EO-AUDIT release {} node={} incarnation={} claim={} reason={}",
+                    audit_io_id(id),
+                    node_id,
+                    incarnation,
+                    audit_claim(*claim_id),
+                    reason
+                );
                 result.send_replace(Some(SharedIoResult::Retry));
                 return false;
             }
@@ -1642,6 +1666,14 @@ impl ExportRegistry {
                 };
                 inner.next_io_claim_id += 1;
                 let (result, _) = watch::channel(None);
+                log::info!(
+                    "EO-AUDIT grant {} ident={} node={} incarnation={} claim={}",
+                    audit_io_id(entry.key()),
+                    key.identifier,
+                    requester_node_id,
+                    requester_incarnation,
+                    audit_claim(claim_id)
+                );
                 entry.insert(IoResolutionState::Running {
                     claim_id,
                     node_id: requester_node_id,
@@ -1784,6 +1816,17 @@ impl ExportRegistry {
             }) if *committing_claim == claim_id => (),
             _ => return Err(export_registry_error("I/O commit is no longer pending")),
         }
+        log::info!(
+            "EO-AUDIT commit {} ident={} claim={} outcome={}",
+            audit_io_id(&key.id),
+            key.identifier,
+            audit_claim(claim_id),
+            if outcome.is_ok() {
+                "completed"
+            } else {
+                "failed"
+            }
+        );
         let (terminal, shared_outcome) = match outcome {
             Ok(outputs) => (
                 IoResolutionState::Completed(outputs.clone()),
@@ -1813,6 +1856,11 @@ impl ExportRegistry {
             if let Some(IoResolutionState::Committing { result, .. }) =
                 inner.io_resolutions.remove(&key.id)
             {
+                log::info!(
+                    "EO-AUDIT release {} claim={} reason=commit-aborted",
+                    audit_io_id(&key.id),
+                    audit_claim(claim_id)
+                );
                 result.send_replace(Some(SharedIoResult::Retry));
             }
         }
@@ -1828,6 +1876,11 @@ impl ExportRegistry {
             if let Some(IoResolutionState::Running { result, .. }) =
                 inner.io_resolutions.remove(&key.id)
             {
+                log::info!(
+                    "EO-AUDIT release {} claim={} reason=winner-release",
+                    audit_io_id(&key.id),
+                    audit_claim(claim_id)
+                );
                 result.send_replace(Some(SharedIoResult::Retry));
             }
         }
@@ -2030,7 +2083,12 @@ impl ExportRegistry {
             return;
         };
         let incarnation = session.incarnation;
-        release_running_io_claims(&mut inner.io_resolutions, node_id, |old| old != incarnation);
+        release_running_io_claims(
+            &mut inner.io_resolutions,
+            node_id,
+            "worker-restart",
+            |old| old != incarnation,
+        );
         if inner.recovering_workers.remove(&node_id) && inner.recovering_workers.is_empty() {
             inner.recovering_runs.clear();
             self.io_replay_complete.send_replace(true);
@@ -2041,7 +2099,12 @@ impl ExportRegistry {
     #[cfg(feature = "exactly-once")]
     pub(crate) fn expire_previous_io_claims(&self, node_id: u64, incarnation: u64) {
         let mut inner = self.inner.lock().unwrap();
-        release_running_io_claims(&mut inner.io_resolutions, node_id, |old| old == incarnation);
+        release_running_io_claims(
+            &mut inner.io_resolutions,
+            node_id,
+            "restart-deadline",
+            |old| old == incarnation,
+        );
     }
 
     /// Marks a worker session as disconnected. Returns false if a newer session already replaced it.
@@ -2072,7 +2135,12 @@ impl ExportRegistry {
             "Worker node {} did not reconnect in time, releasing its running I/O",
             node_id
         );
-        release_running_io_claims(&mut inner.io_resolutions, node_id, |_| true);
+        release_running_io_claims(
+            &mut inner.io_resolutions,
+            node_id,
+            "disconnect-timeout",
+            |_| true,
+        );
     }
 
     /// Owner side of a journaled worker completion delivered over the queue connection.
