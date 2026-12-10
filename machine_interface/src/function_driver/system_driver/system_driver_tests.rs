@@ -228,6 +228,7 @@ mod reqwest_io {
 #[cfg(feature = "kvm")]
 mod kvm_body_domain {
     use crate::{function_driver::system_driver::reqwest::http_request, Position};
+    use dandelion_commons::{DandelionError, DandelionResult, DomainError};
     use memory::context::{
         kvm::{KvmMemoryDomain, PageType, PAGE_SIZE},
         read_only::ReadOnlyContext,
@@ -237,7 +238,7 @@ mod kvm_body_domain {
 
     const PATTERN_SIZE: usize = 100_003;
 
-    fn fetch_pattern(port: u16, domain: &dyn MemoryDomain) -> Arc<Context> {
+    fn fetch_pattern(port: u16, domain: &dyn MemoryDomain) -> DandelionResult<Arc<Context>> {
         let request = format!("GET http://127.0.0.1:{}/get_pattern HTTP/1.1", port).into_bytes();
         let request_size = request.len();
         let request_context =
@@ -254,9 +255,8 @@ mod kvm_body_domain {
                 },
                 request_context,
                 Some(domain),
-            ))
-            .unwrap();
-        contexts.pop().unwrap()
+            ))?;
+        Ok(contexts.pop().unwrap())
     }
 
     fn expected_pattern() -> Vec<u8> {
@@ -268,7 +268,7 @@ mod kvm_body_domain {
         let port = 9003;
         let _server = super::HttpServer::start(port);
         let domain = KvmMemoryDomain::init(MemoryResource::Anonymous { size: 16 << 20 }).unwrap();
-        let body = &fetch_pattern(port, domain.as_ref());
+        let body = &fetch_pattern(port, domain.as_ref()).unwrap();
 
         let expected = expected_pattern();
         assert!(matches!(body.context, ContextType::Kvm(_)));
@@ -304,9 +304,8 @@ mod kvm_body_domain {
         assert_eq!(expected, read_back);
     }
 
-    // TODO: check if we actually want this
     #[test_log::test]
-    fn test_http_body_falls_back_to_heap_when_domain_is_full() {
+    fn test_http_body_fails_when_domain_is_full() {
         let port = 9004;
         let _server = super::HttpServer::start(port);
         let domain = KvmMemoryDomain::init(MemoryResource::Anonymous { size: 2 << 20 }).unwrap();
@@ -314,10 +313,9 @@ mod kvm_body_domain {
         let mut filler = domain.acquire_context(2 << 20).unwrap();
         filler.write(0, &vec![0u8; (511 - 10) * PAGE_SIZE]).unwrap();
 
-        let body = fetch_pattern(port, domain.as_ref());
-        assert!(matches!(body.context, ContextType::Bytes(_)));
-        let mut read_back = vec![0u8; PATTERN_SIZE];
-        body.read(0, &mut read_back).unwrap();
-        assert_eq!(expected_pattern(), read_back);
+        assert!(matches!(
+            fetch_pattern(port, domain.as_ref()).err().unwrap().error,
+            DandelionError::DomainError(DomainError::ReachedCapacity)
+        ));
     }
 }

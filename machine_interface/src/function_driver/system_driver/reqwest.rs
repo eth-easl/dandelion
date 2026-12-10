@@ -16,17 +16,14 @@ use http::{version::Version as HttpVersion, HeaderName, HeaderValue, Method as H
 use log::{debug, error, trace, warn};
 use memcache::Client as MemcachedClient;
 use memory::{
-    context::{
-        bytes::BytesContext, read_only::ReadOnlyContext, ContextTrait, MemoryDomain,
-        MIN_REMAP_ALIGNMENT,
-    },
+    context::{bytes::BytesContext, read_only::ReadOnlyContext, ContextTrait, MemoryDomain},
     DataSet, ItemData,
 };
 use memory::{data::LocalData, Context, DataItem};
 use reqwest::{header::HeaderMap, Client as HttpClient, Response};
 use std::{
     collections::{btree_map::Entry, BTreeMap},
-    sync::{Arc, Once, OnceLock},
+    sync::{Arc, OnceLock},
 };
 use tokio::{
     spawn,
@@ -250,71 +247,29 @@ fn parse_request<RequestType: Request>(
     RequestType::from_raw(request_buffer)
 }
 
-// TODO: still need to check if we actually want this
-static DOMAIN_FULL_WARNING: Once = Once::new();
-
-/// Writes a response body of items with known sizes into a context from `domain`, frame by frame.
-/// Each item starts at a multiple of `MIN_REMAP_ALIGNMENT`, so it can be remapped later.
-/// TODO: Falls back to a heap buffer if the domain cannot hold the body.
-pub async fn read_items_into_domain(
+/// Writes a body of known length into a context from `domain`, frame by frame.
+async fn read_body_into_domain(
     response: &mut Response,
-    item_sizes: &[usize],
+    length: usize,
     domain: &dyn MemoryDomain,
-) -> DandelionResult<(Context, Vec<Position>)> {
-    let mut positions = Vec::with_capacity(item_sizes.len());
-    let mut total_size = 0usize;
-    for &size in item_sizes {
-        let offset = total_size.next_multiple_of(MIN_REMAP_ALIGNMENT);
-        positions.push(Position { offset, size });
-        total_size = offset + size;
-    }
-
-    let mut domain_context = domain.acquire_context(total_size).ok();
-    let mut heap_body = Vec::new();
-    let mut items = positions.iter().filter(|position| position.size > 0);
-    let mut current_item = items.next();
-    let mut item_written = 0;
-    while let Some(mut frame) = response
+) -> DandelionResult<Context> {
+    let mut context = domain.acquire_context(length)?;
+    let mut written = 0;
+    while let Some(frame) = response
         .chunk()
         .await
         .or(err_dandelion!(DandelionError::SystemFuncResponseError))?
     {
-        while !frame.is_empty() {
-            let Some(position) = current_item else {
-                return err_dandelion!(DandelionError::SystemFuncResponseError);
-            };
-            let part = frame.split_to(frame.len().min(position.size - item_written));
-            let offset = position.offset + item_written;
-            if let Some(context) = domain_context.as_mut() {
-                if let Err(err) = context.write(offset, &part) {
-                    DOMAIN_FULL_WARNING.call_once(|| {
-                        warn!("IO body domain is full, using heap buffers: {:?}", err)
-                    });
-                    heap_body = vec![0; offset];
-                    context.read(0, &mut heap_body)?;
-                    heap_body.reserve(total_size - offset);
-                    domain_context = None;
-                }
-            }
-            if domain_context.is_none() {
-                heap_body.resize(offset, 0);
-                heap_body.extend_from_slice(&part);
-            }
-            item_written += part.len();
-            if item_written == position.size {
-                current_item = items.next();
-                item_written = 0;
-            }
+        if written + frame.len() > length {
+            return err_dandelion!(DandelionError::SystemFuncResponseError);
         }
+        context.write(written, &frame)?;
+        written += frame.len();
     }
-    if current_item.is_some() {
+    if written != length {
         return err_dandelion!(DandelionError::SystemFuncResponseError);
     }
-    let context = match domain_context {
-        Some(context) => context,
-        None => BytesContext::create_context(vec![Bytes::from(heap_body)], total_size),
-    };
-    Ok((context, positions))
+    Ok(context)
 }
 
 /// Keeps the frames as they arrive and puts them into a `BytesContext`.
@@ -398,9 +353,7 @@ pub(crate) async fn http_request(
 
     let body_context = match (content_length, body_domain) {
         (Some(length), Some(domain)) => {
-            read_items_into_domain(&mut response, &[length], domain)
-                .await?
-                .0
+            read_body_into_domain(&mut response, length, domain).await?
         }
         _ => read_body_into_bytes_ctx(&mut response, content_length).await?,
     };

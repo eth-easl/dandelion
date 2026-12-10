@@ -37,7 +37,7 @@ use std::{
     ops::Deref,
     ptr::{self, NonNull},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -296,6 +296,7 @@ impl KvmContext {
     pub unsafe fn get_page(&self, address: usize) -> DandelionResult<Page> {
         self.backing_memory.take_page(address)
     }
+
     /// Adds a page at the give offset
     pub fn add_page(&mut self, offset: usize) -> DandelionResult<(u64, &mut [u8])> {
         debug_assert_ne!(0, offset);
@@ -311,6 +312,63 @@ impl KvmContext {
                 ))
             }
         }
+    }
+
+    /// Backs `[0, size)` of a context without pages with fresh pages, taken in one batch.
+    /// Nothing is zeroed except the buffer behind `size` in the last page.
+    pub fn back_with_fresh_pages(&mut self, size: usize) -> DandelionResult<()> {
+        if !self.overlay.is_empty() || size > self.context_size {
+            return err_dandelion!(DandelionError::InvalidWrite);
+        }
+
+        // rotate the first free list, so concurrent callers do not contend on one lock
+        static NEXT_QUEUE: AtomicUsize = AtomicUsize::new(0);
+        let first_queue = NEXT_QUEUE.fetch_add(1, Ordering::Relaxed) % NUM_PAGE_QUEUES;
+        let pages = self
+            .backing_memory
+            .take_pages(first_queue * PAGE_SIZE, size.div_ceil(PAGE_SIZE))?;
+        if let Some(last) = pages.last() {
+            let tail_start = **last as usize + (size - 1) % PAGE_SIZE + 1;
+            self.backing_memory.get_mut_u8()[tail_start..**last as usize + PAGE_SIZE].fill(0);
+        }
+        self.overlay = pages
+            .into_iter()
+            .enumerate()
+            .map(|(index, page)| (index * PAGE_SIZE, (PageType::Page, page)))
+            .collect();
+        Ok(())
+    }
+
+    /// Returns mutable slices covering `[0, size)` in order, merging physically adjacent pages.
+    /// All pages in the range must be owned by this context alone, not copy on write or shared.
+    pub fn page_slices_mut(&mut self, size: usize) -> DandelionResult<Vec<&mut [u8]>> {
+        if size > self.context_size {
+            return err_dandelion!(DandelionError::InvalidWrite);
+        }
+
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for offset in (0..size).step_by(PAGE_SIZE) {
+            let page = match self.overlay.get(&offset) {
+                Some((PageType::Page, page)) if Arc::strong_count(&page.inner) == 1 => {
+                    **page as usize
+                }
+                _ => return err_dandelion!(DandelionError::InvalidWrite),
+            };
+            let length = usize::min(PAGE_SIZE, size - offset);
+            match runs.last_mut() {
+                Some((start, run_length)) if *start + *run_length == page => *run_length += length,
+                _ => runs.push((page, length)),
+            }
+        }
+        let base = self.backing_memory.get_mut_u8().as_mut_ptr();
+
+        // SAFETY: the pages are disjoint and owned by this context, which stays borrowed mutably
+        Ok(runs
+            .into_iter()
+            .map(|(start, length)| unsafe {
+                core::slice::from_raw_parts_mut(base.add(start), length)
+            })
+            .collect())
     }
 
     pub fn get_subcontext(&self, position: &Position) -> Context {
@@ -1004,6 +1062,63 @@ mod kvm_tests {
 
         drop(shared);
         assert_eq!(free_before, domain.free_pages());
+    }
+
+    #[test]
+    fn fresh_pages_cover_range_as_slices_and_are_freed() {
+        let domain = kvm_domain(2 << 20);
+        // leave stale data in the free pages, to check that the tail is zeroed
+        kvm_context(&domain, 8 * PAGE_SIZE)
+            .write(0, &vec![0xFF_u8; 8 * PAGE_SIZE])
+            .unwrap();
+        let free_before = domain.free_pages();
+        let size = 5 * PAGE_SIZE + 123;
+        let data = pattern(size);
+
+        let mut context = kvm_context(&domain, size);
+        context.back_with_fresh_pages(size).unwrap();
+        let mut written = 0;
+        for slice in context.page_slices_mut(size).unwrap() {
+            slice.copy_from_slice(&data[written..written + slice.len()]);
+            written += slice.len();
+        }
+        assert_eq!(size, written);
+        assert_eq!(free_before - 6, domain.free_pages());
+        let mut read_back = vec![0u8; 6 * PAGE_SIZE];
+        context.read(0, &mut read_back[..size]).unwrap();
+        assert_eq!(data, read_back[..size]);
+        let last_page = *context.overlay[&(5 * PAGE_SIZE)].1 as usize;
+        assert!(
+            context.backing_memory.get_mut_u8()[last_page + 123..last_page + PAGE_SIZE]
+                .iter()
+                .all(|byte| *byte == 0)
+        );
+        assert!(context.back_with_fresh_pages(size).is_err());
+
+        drop(context);
+        assert_eq!(free_before, domain.free_pages());
+        let mut empty = kvm_context(&domain, 0);
+        empty.back_with_fresh_pages(0).unwrap();
+        assert!(empty.page_slices_mut(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn page_slices_are_refused_for_unbacked_or_shared_pages() {
+        let domain = kvm_domain(2 << 20);
+        let mut context = kvm_context(&domain, 4 * PAGE_SIZE);
+        context.write(0, &pattern(PAGE_SIZE)).unwrap();
+        assert!(context.page_slices_mut(2 * PAGE_SIZE).is_err());
+        assert_eq!(1, context.page_slices_mut(PAGE_SIZE).unwrap().len());
+
+        let shared = context.get_subcontext(&Position {
+            offset: 0,
+            size: PAGE_SIZE,
+        });
+        assert!(context.page_slices_mut(PAGE_SIZE).is_err());
+        let ContextType::Kvm(mut shared) = shared.context else {
+            panic!("Should get a kvm context");
+        };
+        assert!(shared.page_slices_mut(PAGE_SIZE).is_err());
     }
 
     // transfer tests

@@ -415,7 +415,7 @@ fn main() {
             data_server_port,
             export_registry.clone(),
         ));
-        set_remote_data_client(Arc::new(multinode::data::HttpRemoteDataClient::new(
+        set_remote_data_client(Arc::new(multinode::data::TcpRemoteDataClient::new(
             data_server_urls,
             export_registry,
         )));

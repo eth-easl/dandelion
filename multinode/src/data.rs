@@ -1,115 +1,66 @@
-use dandelion_commons::{
-    dandelion_err, err_dandelion, DandelionError, DandelionResult, MultinodeError,
-};
-use hyper::{
-    body::{Body, Buf, Incoming},
-    service::service_fn,
-    Method, Request, Response, StatusCode,
-};
-use log::{debug, error, trace, warn};
-use machine_interface::function_driver::system_driver::{
-    io_body_domain, reqwest::read_items_into_domain, RemoteDataClient,
-};
+use dandelion_commons::{dandelion_err, DandelionError, DandelionResult, MultinodeError};
+use log::{debug, trace, warn};
+use machine_interface::function_driver::system_driver::{io_body_domain, RemoteDataClient};
+#[cfg(feature = "kvm")]
+use memory::context::ContextType;
 use memory::{
-    context::{bytes::BytesContext, read_only::ReadOnlyContext, ContextTrait},
+    context::{bytes::BytesContext, ContextTrait, MIN_REMAP_ALIGNMENT},
     Context, DataItem, ItemData, LocalData, Position, RemoteData,
 };
 use prost::bytes;
 use std::{
     collections::{BTreeMap, VecDeque},
-    convert::Infallible,
     future::Future,
+    io::{IoSlice, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
     sync::{Arc, Mutex, OnceLock},
 };
 use tokio::{
-    net::TcpListener,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
     signal::unix::SignalKind,
     sync::{Notify, Semaphore},
 };
+
+macro_rules! connection_error {
+    ($err: expr) => {
+        dandelion_err!(DandelionError::Multinode(MultinodeError::ConnectionFailed(
+            $err.to_string()
+        )))
+    };
+}
+
+macro_rules! request_error {
+    ($err: expr) => {
+        dandelion_err!(DandelionError::Multinode(MultinodeError::RequestFailed(
+            $err.to_string()
+        )))
+    };
+}
+
+// Wire format, little endian, several requests one after the other per connection.
+// Request: `MAGIC | op u8 | count u32 | count entries`, where a `GET` entry is
+// `data_id u64 | offset u64 | length u64` (a byte range of an item) and a `DELETE` entry is
+// `data_id u64`. Response: `STATUS_OK` followed by the requested ranges back to back, or
+// `STATUS_ERROR | length u32 | message`.
+const MAGIC: u8 = 0xDA;
+const OP_GET: u8 = 1;
+const OP_DELETE: u8 = 2;
+const STATUS_OK: u8 = 0;
+const STATUS_ERROR: u8 = 1;
+const HEADER_SIZE: usize = 6;
+const GET_ENTRY_SIZE: usize = 24;
+const DELETE_ENTRY_SIZE: usize = 8;
+const MAX_REQUEST_ENTRIES: usize = 1 << 20;
+/// Most buffers per vectored read or write (`IOV_MAX`).
+const MAX_IOVECS: usize = 1024;
+const MAX_IDLE_CONNECTIONS: usize = 256;
 
 #[derive(Clone)]
 struct ExportedData {
     context: Arc<Context>,
     position: Position,
-}
-
-// TODO: use a TCP socket instead of hyper then we don't need this
-impl bytes::Buf for ExportedData {
-    fn remaining(&self) -> usize {
-        self.position.size
-    }
-
-    fn advance(&mut self, cnt: usize) {
-        self.position.offset += cnt;
-        self.position.size -= cnt;
-    }
-
-    fn chunk(&self) -> &[u8] {
-        self.context
-            .get_chunk_ref(self.position.offset, self.position.size)
-            .unwrap()
-    }
-
-    fn chunks_vectored<'a>(&'a self, dst: &mut [std::io::IoSlice<'a>]) -> usize {
-        let size = self.position.size;
-        let offset = self.position.offset;
-        let mut bytes_read = 0;
-        let mut slice_index = 0;
-        while bytes_read < size && slice_index < dst.len() {
-            let new_chunk = self
-                .context
-                .get_chunk_ref(offset + bytes_read, size - bytes_read)
-                .unwrap();
-            dst[slice_index] = std::io::IoSlice::new(new_chunk);
-            slice_index += 1;
-            bytes_read += new_chunk.len();
-        }
-        slice_index
-    }
-}
-
-struct ExportedBody {
-    inner: VecDeque<ExportedData>,
-}
-
-impl ExportedBody {
-    fn new_error(string: String) -> Self {
-        let mut inner = VecDeque::with_capacity(1);
-        let string_size = string.len();
-        inner.push_back(ExportedData {
-            context: Arc::new(
-                ReadOnlyContext::from_boxed(string.into_bytes().into_boxed_slice()).unwrap(),
-            ),
-            position: Position {
-                offset: 0,
-                size: string_size,
-            },
-        });
-        Self { inner }
-    }
-
-    fn new_single(data: ExportedData) -> Self {
-        let mut inner = VecDeque::with_capacity(1);
-        inner.push_back(data);
-        Self { inner }
-    }
-}
-
-impl hyper::body::Body for ExportedBody {
-    type Data = ExportedData;
-    type Error = DandelionError;
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        std::task::Poll::Ready(
-            self.inner
-                .pop_front()
-                .map(|data| Ok(hyper::body::Frame::data(data))),
-        )
-    }
 }
 
 // TODO: use composition hashid and item index to uniquely identify data to avoid
@@ -176,8 +127,9 @@ impl ExportRegistry {
         let inner = self.inner.lock().unwrap();
         match inner.data.get(&data_id) {
             Some(exported_data) => Ok(exported_data.clone()),
-            None => err_dandelion!(DandelionError::Multinode(MultinodeError::RequestFailed(
-                format!("Unknown remote data id {}", data_id),
+            None => Err(request_error!(format!(
+                "Unknown remote data id {}",
+                data_id
             ))),
         }
     }
@@ -193,12 +145,10 @@ impl ExportRegistry {
             match inner.data.get(&data_id) {
                 Some(context) => result_data.push_back(context.clone()),
                 None => {
-                    return err_dandelion!(DandelionError::Multinode(
-                        MultinodeError::RequestFailed(format!(
-                            "Unknown remote data id {}",
-                            data_id
-                        ),)
-                    ));
+                    return Err(request_error!(format!(
+                        "Unknown remote data id {}",
+                        data_id
+                    )));
                 }
             };
         }
@@ -213,8 +163,9 @@ impl ExportRegistry {
         );
         let mut inner = self.inner.lock().unwrap();
         let Some(_) = inner.data.remove(&data_id) else {
-            return err_dandelion!(DandelionError::Multinode(MultinodeError::RequestFailed(
-                format!("Unknown remote data id {}", data_id),
+            return Err(request_error!(format!(
+                "Unknown remote data id {}",
+                data_id
             )));
         };
         if inner.data.is_empty() {
@@ -268,82 +219,282 @@ impl ExportRegistry {
     }
 }
 
-/// Reads a body holding items of the given sizes.
-async fn read_items(
-    mut response: reqwest::Response,
-    item_sizes: &[usize],
-) -> DandelionResult<(Arc<Context>, Vec<Position>)> {
-    // read items directly into domain if there is one
-    if let Some(domain) = io_body_domain() {
-        let (context, positions) =
-            read_items_into_domain(&mut response, item_sizes, domain.as_ref().as_ref()).await?;
-        return Ok((Arc::new(context), positions));
-    }
-
-    // fallback: read items into BytesContext
-    let mut size = 0;
-    let mut body = Vec::new();
-    while let Some(frame) = response
-        .chunk()
-        .await
-        .or(err_dandelion!(DandelionError::SystemFuncResponseError))?
-    {
-        size += frame.len();
-        body.push(frame);
-    }
-    let mut offset = 0;
-    let mut positions = Vec::with_capacity(item_sizes.len());
-    for &item_size in item_sizes {
-        positions.push(Position {
-            offset,
-            size: item_size,
-        });
-        offset += item_size;
-    }
-    if offset != size {
-        return err_dandelion!(DandelionError::SystemFuncResponseError);
-    }
-    Ok((
-        Arc::new(BytesContext::create_context(body, size)),
-        positions,
-    ))
+fn request_header(op: u8, count: usize, entry_size: usize) -> Vec<u8> {
+    let mut request = Vec::with_capacity(HEADER_SIZE + count * entry_size);
+    request.push(MAGIC);
+    request.push(op);
+    request.extend((count as u32).to_le_bytes());
+    request
 }
 
-pub struct HttpRemoteDataClient {
-    node_map: BTreeMap<u64, String>,
-    local_registry: ExportRegistry,
-    client: reqwest::Client,
+/// Splits the first `size` bytes off the front of `slices`.
+fn take_bytes<'a>(slices: &mut VecDeque<&'a mut [u8]>, mut size: usize) -> Vec<&'a mut [u8]> {
+    let mut taken = Vec::new();
+    while size > 0 {
+        let slice = slices
+            .pop_front()
+            .expect("Should cover the requested bytes");
+        if slice.len() > size {
+            let (front, back) = slice.split_at_mut(size);
+            slices.push_front(back);
+            taken.push(front);
+            break;
+        }
+        size -= slice.len();
+        taken.push(slice);
+    }
+    taken
 }
 
-impl HttpRemoteDataClient {
-    pub fn new(node_map: BTreeMap<u64, String>, local_registry: ExportRegistry) -> Self {
-        Self {
-            node_map,
-            local_registry,
-            client: reqwest::Client::new(),
+async fn read_exact_vectored(stream: &TcpStream, buffers: Vec<&mut [u8]>) -> std::io::Result<()> {
+    let mut io_slices: Vec<IoSliceMut> = buffers
+        .into_iter()
+        .filter(|buffer| !buffer.is_empty())
+        .map(IoSliceMut::new)
+        .collect();
+    let mut remaining = &mut io_slices[..];
+    while !remaining.is_empty() {
+        stream.readable().await?;
+        let batch = usize::min(MAX_IOVECS, remaining.len());
+        match stream.try_read_vectored(&mut remaining[..batch]) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => IoSliceMut::advance_slices(&mut remaining, read),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => (),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+async fn write_all_vectored(stream: &mut TcpStream, buffers: &[&[u8]]) -> std::io::Result<()> {
+    for batch in buffers.chunks(MAX_IOVECS) {
+        let mut io_slices: Vec<IoSlice> = batch.iter().map(|buffer| IoSlice::new(buffer)).collect();
+        let mut remaining = &mut io_slices[..];
+        while !remaining.is_empty() {
+            match stream.write_vectored(remaining).await? {
+                0 => return Err(std::io::ErrorKind::WriteZero.into()),
+                written => IoSlice::advance_slices(&mut remaining, written),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A byte range of an exported item.
+struct ItemRange {
+    data_id: u64,
+    offset: usize,
+    length: usize,
+}
+
+/// Memory that fetched items are received into.
+enum FetchBuffer {
+    /// Fresh pages of a kvm context from the io body domain.
+    #[cfg(feature = "kvm")]
+    Pages(Box<memory::context::kvm::KvmContext>),
+    /// Heap memory, copied into the context from the io body domain if there is one.
+    Heap(Vec<u8>, Option<Context>),
+}
+
+impl FetchBuffer {
+    fn new(size: usize) -> DandelionResult<Self> {
+        let Some(domain) = io_body_domain() else {
+            return Ok(Self::Heap(vec![0; size], None));
+        };
+        match domain.acquire_context(size)?.context {
+            #[cfg(feature = "kvm")]
+            ContextType::Kvm(mut kvm) => {
+                kvm.back_with_fresh_pages(size)?;
+                Ok(Self::Pages(kvm))
+            }
+            other => Ok(Self::Heap(vec![0; size], Some(Context::new(other, size)))),
         }
     }
 
-    fn remote_data_url(&self, node_id: u64) -> DandelionResult<String> {
-        let address =
-            self.node_map
-                .get(&node_id)
-                .ok_or(dandelion_err!(DandelionError::Multinode(
-                    MultinodeError::ConfigError(format!(
-                        "No data server configured for node {}",
-                        node_id
-                    ))
-                )))?;
-        let base_url = if address.starts_with("http://") || address.starts_with("https://") {
-            address.clone()
-        } else {
-            format!("http://{}", address)
+    /// Returns the destination of each item, with the gaps between the items zeroed.
+    fn item_slices(&mut self, positions: &[Position]) -> DandelionResult<Vec<&mut [u8]>> {
+        let size = positions.last().map_or(0, |last| last.offset + last.size);
+        let mut slices: VecDeque<&mut [u8]> = match self {
+            #[cfg(feature = "kvm")]
+            Self::Pages(kvm) => kvm.page_slices_mut(size)?.into(),
+            Self::Heap(heap, _) => VecDeque::from([&mut heap[..size]]),
         };
-        Ok(format!("{}/data/", base_url.trim_end_matches('/'),))
+        let mut item_slices = Vec::new();
+        let mut end = 0;
+        for position in positions {
+            for gap in take_bytes(&mut slices, position.offset - end) {
+                gap.fill(0);
+            }
+            item_slices.extend(take_bytes(&mut slices, position.size));
+            end = position.offset + position.size;
+        }
+        Ok(item_slices)
+    }
+
+    fn into_context(self, size: usize) -> DandelionResult<Context> {
+        match self {
+            #[cfg(feature = "kvm")]
+            Self::Pages(kvm) => Ok(Context::new(ContextType::Kvm(kvm), size)),
+            Self::Heap(heap, Some(mut context)) => {
+                context.write(0, &heap)?;
+                Ok(context)
+            }
+            Self::Heap(heap, None) => Ok(BytesContext::create_context(
+                vec![bytes::Bytes::from(heap)],
+                size,
+            )),
+        }
     }
 }
 
-impl RemoteDataClient for HttpRemoteDataClient {
+/// Sends a request and returns the status byte of the response.
+async fn send_request(stream: &mut TcpStream, request: &[u8]) -> std::io::Result<u8> {
+    stream.write_all(request).await?;
+    stream.read_u8().await
+}
+
+async fn read_error_message(stream: &mut TcpStream) -> std::io::Result<String> {
+    let mut message = vec![0u8; stream.read_u32_le().await? as usize];
+    stream.read_exact(&mut message).await?;
+    Ok(String::from_utf8_lossy(&message).into_owned())
+}
+
+pub struct TcpRemoteDataClient {
+    addresses: BTreeMap<u64, String>,
+    local_registry: ExportRegistry,
+    idle_connections: Mutex<BTreeMap<u64, Vec<TcpStream>>>,
+}
+
+impl TcpRemoteDataClient {
+    pub fn new(data_server_urls: BTreeMap<u64, String>, local_registry: ExportRegistry) -> Self {
+        let addresses = data_server_urls
+            .into_iter()
+            .map(|(node_id, url)| (node_id, crate::config::tcp_address(&url)))
+            .collect();
+        Self {
+            addresses,
+            local_registry,
+            idle_connections: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    async fn connect(&self, node_id: u64) -> DandelionResult<TcpStream> {
+        let address = self.addresses.get(&node_id).ok_or_else(|| {
+            dandelion_err!(DandelionError::Multinode(MultinodeError::ConfigError(
+                format!("No data server configured for node {}", node_id)
+            )))
+        })?;
+        let stream = TcpStream::connect(address)
+            .await
+            .map_err(|err| connection_error!(err))?;
+        stream
+            .set_nodelay(true)
+            .map_err(|err| connection_error!(err))?;
+        Ok(stream)
+    }
+
+    fn take_idle(&self, node_id: u64) -> Option<TcpStream> {
+        self.idle_connections
+            .lock()
+            .unwrap()
+            .get_mut(&node_id)
+            .and_then(Vec::pop)
+    }
+
+    fn return_idle(&self, node_id: u64, stream: TcpStream) {
+        let mut idle_connections = self.idle_connections.lock().unwrap();
+        let idle = idle_connections.entry(node_id).or_default();
+        if idle.len() < MAX_IDLE_CONNECTIONS {
+            idle.push(stream);
+        }
+    }
+
+    /// Sends `request` to `node_id` and receives the response data into `destination`.
+    async fn request(
+        &self,
+        node_id: u64,
+        request: &[u8],
+        destination: Vec<&mut [u8]>,
+    ) -> DandelionResult<()> {
+        let mut idle = self.take_idle(node_id);
+        let (mut stream, status) = loop {
+            let reused = idle.is_some();
+            let mut stream = match idle.take() {
+                Some(stream) => stream,
+                None => self.connect(node_id).await?,
+            };
+            match send_request(&mut stream, request).await {
+                Ok(status) => break (stream, status),
+                // the remote may have closed an idle connection, nothing was received yet
+                Err(err) if reused => debug!("Idle data connection failed, reconnecting: {}", err),
+                Err(err) => return Err(connection_error!(err)),
+            }
+        };
+        match status {
+            STATUS_OK => read_exact_vectored(&stream, destination)
+                .await
+                .map_err(|err| connection_error!(err))?,
+            STATUS_ERROR => {
+                let message = read_error_message(&mut stream)
+                    .await
+                    .map_err(|err| connection_error!(err))?;
+                self.return_idle(node_id, stream);
+                return Err(request_error!(message));
+            }
+            status => return Err(connection_error!(format!("Unknown status {}", status))),
+        }
+        self.return_idle(node_id, stream);
+        Ok(())
+    }
+
+    async fn fetch_ranges(
+        &self,
+        node_id: u64,
+        ranges: &[ItemRange],
+        destination: Vec<&mut [u8]>,
+    ) -> DandelionResult<()> {
+        let mut request = request_header(OP_GET, ranges.len(), GET_ENTRY_SIZE);
+        for range in ranges {
+            request.extend(range.data_id.to_le_bytes());
+            request.extend((range.offset as u64).to_le_bytes());
+            request.extend((range.length as u64).to_le_bytes());
+        }
+        self.request(node_id, &request, destination).await
+    }
+
+    /// Fetches items into one context, each at an offset that can be remapped.
+    async fn fetch_items(
+        &self,
+        node_id: u64,
+        items: &[&RemoteData],
+    ) -> DandelionResult<(Arc<Context>, Vec<Position>)> {
+        let mut positions = Vec::with_capacity(items.len());
+        let mut total_size = 0usize;
+        for item in items {
+            let offset = total_size.next_multiple_of(MIN_REMAP_ALIGNMENT);
+            positions.push(Position {
+                offset,
+                size: item.size,
+            });
+            total_size = offset + item.size;
+        }
+        let ranges: Vec<ItemRange> = items
+            .iter()
+            .map(|item| ItemRange {
+                data_id: item.data_id,
+                offset: 0,
+                length: item.size,
+            })
+            .collect();
+
+        let mut buffer = FetchBuffer::new(total_size)?;
+        let destination = buffer.item_slices(&positions)?;
+        self.fetch_ranges(node_id, &ranges, destination).await?;
+        Ok((Arc::new(buffer.into_context(total_size)?), positions))
+    }
+}
+
+impl RemoteDataClient for TcpRemoteDataClient {
     fn resolve_remote_data(
         &self,
         data: RemoteData,
@@ -357,20 +508,7 @@ impl RemoteDataClient for HttpRemoteDataClient {
             if data.node_id == self.local_registry.node_id {
                 return self.local_registry.fetch_context(data.data_id);
             }
-
-            let mut url = self.remote_data_url(data.node_id)?;
-            url.push_str(&format!("{}", data.data_id));
-            let response = self.client.get(url).send().await.map_err(|err| {
-                dandelion_err!(DandelionError::Multinode(MultinodeError::ConnectionFailed(
-                    err.to_string(),
-                )))
-            })?;
-            if !response.status().is_success() {
-                return err_dandelion!(DandelionError::Multinode(MultinodeError::RequestFailed(
-                    response.status().to_string(),
-                )));
-            }
-            let (context, positions) = read_items(response, &[data.size]).await?;
+            let (context, positions) = self.fetch_items(data.node_id, &[&data]).await?;
             trace!("Finished resolving remote data");
             // make sure data is only dropped once we have resolved it
             drop(data);
@@ -417,33 +555,7 @@ impl RemoteDataClient for HttpRemoteDataClient {
                 return Ok(resolved_items);
             }
 
-            let mut body_data = Vec::with_capacity(remote_items.len() * size_of::<u64>());
-            for remote_item in remote_items.iter() {
-                body_data.extend(remote_item.data_id.to_le_bytes());
-            }
-
-            // for multi item we use the /data/ url without any item id
-            let url = self.remote_data_url(node_id)?;
-            let response = self
-                .client
-                .get(url)
-                .body(body_data)
-                .send()
-                .await
-                .map_err(|err| {
-                    dandelion_err!(DandelionError::Multinode(MultinodeError::ConnectionFailed(
-                        err.to_string(),
-                    )))
-                })?;
-            if !response.status().is_success() {
-                return err_dandelion!(DandelionError::Multinode(MultinodeError::RequestFailed(
-                    response.status().to_string(),
-                )));
-            }
-
-            // assumes that returned items have the same ordering as they were requested in
-            let item_sizes: Vec<usize> = remote_items.iter().map(|item| item.size).collect();
-            let (context, positions) = read_items(response, &item_sizes).await?;
+            let (context, positions) = self.fetch_items(node_id, &remote_items).await?;
             trace!("Finished resolving remote data");
             // the remote items are borrowed from the caller, which drops them only after the
             // data has been resolved
@@ -481,136 +593,125 @@ impl RemoteDataClient for HttpRemoteDataClient {
             if node_id == self.local_registry.node_id {
                 return self.local_registry.delete_exported_data(data_id);
             }
-
-            let mut url = self.remote_data_url(node_id)?;
-            url.push_str(&format!("{}", data_id));
-
-            let response = self.client.delete(url).send().await.map_err(|err| {
-                dandelion_err!(DandelionError::Multinode(MultinodeError::ConnectionFailed(
-                    err.to_string(),
-                )))
-            })?;
-            if !response.status().is_success() {
-                return err_dandelion!(DandelionError::Multinode(MultinodeError::RequestFailed(
-                    response.status().to_string(),
-                )));
-            }
-            Ok(())
+            let mut request = request_header(OP_DELETE, 1, DELETE_ENTRY_SIZE);
+            request.extend(data_id.to_le_bytes());
+            self.request(node_id, &request, Vec::new()).await
         })
     }
 }
 
-// TODO: make data service handler copy free
-async fn service(
-    req: Request<Incoming>,
-    export_registry: ExportRegistry,
-    semaphore: Arc<Semaphore>,
-) -> Result<Response<ExportedBody>, Infallible> {
-    let permit = semaphore.acquire_owned().await.unwrap();
-    let convert_error_string = |err_string| {
-        warn!("Failed to serve remote data request: {}", err_string);
-        let mut response = Response::new(ExportedBody::new_error(err_string));
-        *response.status_mut() = StatusCode::BAD_REQUEST;
-        Ok(response)
-    };
-
-    let id_string = match req.uri().path().strip_prefix("/data/") {
-        Some(id_string) => id_string,
-        None => {
-            return convert_error_string(format!("Unknown data server path {}", req.uri().path()))
+/// Collects the memory of the requested ranges, merging chunks that are adjacent in memory.
+fn response_buffers<'a>(
+    ranges: &[ItemRange],
+    exports: &'a VecDeque<ExportedData>,
+) -> DandelionResult<Vec<&'a [u8]>> {
+    let mut buffers: Vec<&[u8]> = vec![&[STATUS_OK]];
+    for (range, export) in ranges.iter().zip(exports) {
+        if range.offset.saturating_add(range.length) > export.position.size {
+            return Err(request_error!(format!(
+                "Range {}+{} out of bounds for data id {} of size {}",
+                range.offset, range.length, range.data_id, export.position.size
+            )));
         }
-    };
-
-    match req.method() {
-        &Method::DELETE => match id_string.parse::<u64>() {
-            Err(err) => return convert_error_string(format!("Invalid data id: {}", err)),
-            Ok(data_id) => {
-                return match export_registry.delete_exported_data(data_id) {
-                    Err(err) => convert_error_string(format!("Delete failed with: {}", err)),
-                    Ok(()) => Ok(Response::new(ExportedBody {
-                        inner: VecDeque::new(),
-                    })),
+        let mut done = 0;
+        while done < range.length {
+            let chunk = export.context.get_chunk_ref(
+                export.position.offset + range.offset + done,
+                range.length - done,
+            )?;
+            done += chunk.len();
+            let mergeable = buffers.len() > 1;
+            match buffers.last_mut() {
+                Some(last) if mergeable && last.as_ptr_range().end == chunk.as_ptr() => {
+                    // SAFETY: both chunks are adjacent parts of the same mapping
+                    *last = unsafe {
+                        core::slice::from_raw_parts(last.as_ptr(), last.len() + chunk.len())
+                    };
                 }
+                _ => buffers.push(chunk),
             }
-        },
-        &Method::GET => {
-            if !id_string.is_empty() {
-                match id_string.parse::<u64>() {
-                    Err(err) => return convert_error_string(format!("Invalid data id: {}", err)),
-                    Ok(data_id) => {
-                        return match export_registry.get_exported_data(data_id) {
-                            Err(err) => convert_error_string(format!("Get failed with: {}", err)),
-                            Ok(data) => Ok(Response::new(ExportedBody::new_single(data))),
-                        }
-                    }
-                }
-            }
-        }
-        method => {
-            return convert_error_string(format!("Unsupported data server method {}", method))
         }
     }
-    // arrive here means we had GET method, but no single item
-    let mut body = req.into_body();
-    let mut body_pin = Pin::new(&mut body);
-    let mut ids = Vec::new();
-    let mut intermediate = [0u8; 8];
-    let mut offset = 0;
-    // read all the data ids
-    while let Some(frame_result) =
-        futures::future::poll_fn(|cx| body_pin.as_mut().poll_frame(cx)).await
-    {
-        let mut frame = match frame_result.unwrap().into_data() {
-            Ok(frame) => frame,
-            Err(_) => {
-                // if the offset is 0, we can simply ignore trailer frames
-                if offset == 0 {
-                    break;
-                } else {
-                    return convert_error_string(format!(
-                        "Got trailer frame, but still need: {}, to complete data id",
-                        8 - offset,
-                    ));
+    Ok(buffers)
+}
+
+async fn write_error(stream: &mut TcpStream, message: String) -> std::io::Result<()> {
+    warn!("Failed to serve remote data request: {}", message);
+    let mut response = Vec::with_capacity(5 + message.len());
+    response.push(STATUS_ERROR);
+    response.extend((message.len() as u32).to_le_bytes());
+    response.extend(message.as_bytes());
+    stream.write_all(&response).await
+}
+
+async fn serve_requests(
+    stream: &mut TcpStream,
+    export_registry: &ExportRegistry,
+    semaphore: &Semaphore,
+) -> std::io::Result<()> {
+    let mut header = [0u8; HEADER_SIZE];
+    let mut entries = Vec::new();
+    loop {
+        match stream.read_exact(&mut header).await {
+            Ok(_) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        let permit = semaphore.acquire().await.unwrap();
+        let count = u32::from_le_bytes(header[2..].try_into().unwrap()) as usize;
+        let entry_size = match header[1] {
+            OP_GET => GET_ENTRY_SIZE,
+            OP_DELETE => DELETE_ENTRY_SIZE,
+            _ => 0,
+        };
+        if header[0] != MAGIC || entry_size == 0 || count > MAX_REQUEST_ENTRIES {
+            // the length of the request is unknown, so the connection cannot be used anymore
+            return write_error(stream, format!("Malformed request header {:?}", header)).await;
+        }
+        entries.resize(count * entry_size, 0);
+        stream.read_exact(&mut entries).await?;
+        let mut words = entries
+            .as_chunks::<{ size_of::<u64>() }>()
+            .0
+            .iter()
+            .map(|word| u64::from_le_bytes(*word));
+
+        if header[1] == OP_DELETE {
+            let mut failed = None;
+            for data_id in words {
+                if let Err(err) = export_registry.delete_exported_data(data_id) {
+                    failed = Some(err);
                 }
+            }
+            drop(permit);
+            match failed {
+                None => stream.write_all(&[STATUS_OK]).await?,
+                Some(err) => write_error(stream, format!("Delete failed with: {}", err)).await?,
+            }
+            continue;
+        }
+
+        let ranges: Vec<ItemRange> = (0..count)
+            .map(|_| ItemRange {
+                data_id: words.next().unwrap(),
+                offset: words.next().unwrap() as usize,
+                length: words.next().unwrap() as usize,
+            })
+            .collect();
+        let ids = ranges.iter().map(|range| range.data_id).collect();
+        let exports = match export_registry.get_multiple_data(ids) {
+            Ok(exports) => exports,
+            Err(err) => {
+                drop(permit);
+                write_error(stream, format!("Get failed with: {}", err)).await?;
+                continue;
             }
         };
-        if offset > 0 {
-            // This assumes that the next frame should contain at least the remainder of the started u64.
-            if frame.try_copy_to_slice(&mut intermediate[offset..]).is_ok() {
-                ids.push(u64::from_le_bytes(intermediate));
-                offset = 0;
-            } else {
-                return convert_error_string(format!(
-                    "Body did not contain a full array of indices, need: {}, available {}",
-                    8 - offset,
-                    frame.remaining()
-                ));
-            }
+        drop(permit);
+        match response_buffers(&ranges, &exports) {
+            Ok(buffers) => write_all_vectored(stream, &buffers).await?,
+            Err(err) => write_error(stream, format!("Get failed with: {}", err)).await?,
         }
-        while let Ok(data_id) = frame.try_get_u64_le() {
-            ids.push(data_id);
-        }
-        if frame.remaining() > 0 {
-            offset = frame.remaining();
-            frame.copy_to_slice(&mut intermediate[..offset]);
-        }
-    }
-    if !body_pin.is_end_stream() {
-        warn!("Frame poll returned None, but is_end_stream is false");
-    }
-
-    if offset > 0 {
-        return convert_error_string(format!(
-            "Body did not contain a full array of indices, need: {}, with no more frames",
-            8 - offset,
-        ));
-    }
-
-    drop(permit);
-
-    match export_registry.get_multiple_data(ids) {
-        Ok(exports) => Ok(Response::new(ExportedBody { inner: exports })),
-        Err(err) => convert_error_string(err.to_string()),
     }
 }
 
@@ -633,19 +734,15 @@ pub async fn service_loop(port: u16, export_registry: ExportRegistry) {
     loop {
         tokio::select! {
             connection_pair = listener.accept() => {
-                let semaphore_clone = semaphore.clone();
-                let (stream, _) = connection_pair.unwrap();
-                let io = hyper_util::rt::TokioIo::new(stream);
-                let service_registry = export_registry.clone();
+                let (mut stream, _) = connection_pair.unwrap();
+                if let Err(err) = stream.set_nodelay(true) {
+                    warn!("Failed to set nodelay on data connection: {}", err);
+                }
+                let semaphore = semaphore.clone();
+                let export_registry = export_registry.clone();
                 tokio::task::spawn(async move {
-                    if let Err(err) = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                        .serve_connection_with_upgrades(
-                            io,
-                            service_fn(|req| service(req, service_registry.clone(), semaphore_clone.clone())),
-                        )
-                        .await
-                    {
-                        error!("Data request serving failed with error: {:?}", err);
+                    if let Err(err) = serve_requests(&mut stream, &export_registry, &semaphore).await {
+                        debug!("Data connection closed with error: {}", err);
                     }
                 });
             }
@@ -659,12 +756,14 @@ pub async fn service_loop(port: u16, export_registry: ExportRegistry) {
 #[cfg(all(test, feature = "kvm"))]
 mod tests {
     use super::*;
+    use dandelion_commons::DomainError;
     use machine_interface::function_driver::system_driver::set_io_body_domain;
     use memory::context::{
         kvm::{KvmMemoryDomain, PAGE_SIZE},
-        ContextType, MemoryDomain, MemoryResource, MIN_REMAP_ALIGNMENT,
+        read_only::ReadOnlyContext,
+        MemoryDomain, MemoryResource,
     };
-    use std::{net::TcpStream, thread, time::Duration};
+    use std::{thread, time::Duration};
 
     const ITEM_SIZES: [usize; 4] = [3 * PAGE_SIZE + 5, 7, 0, 5 * PAGE_SIZE + 1];
 
@@ -672,6 +771,10 @@ mod tests {
         (0..ITEM_SIZES.iter().sum::<usize>())
             .map(|i| (i % 251) as u8)
             .collect()
+    }
+
+    fn source_context() -> Arc<Context> {
+        Arc::new(ReadOnlyContext::from_boxed(source_data().into_boxed_slice()).unwrap())
     }
 
     /// Exports `ITEM_SIZES` items, back to back in one context, into `registry`.
@@ -694,40 +797,52 @@ mod tests {
             .collect()
     }
 
-    fn source_context() -> Arc<Context> {
-        Arc::new(ReadOnlyContext::from_boxed(source_data().into_boxed_slice()).unwrap())
-    }
-
-    /// Exports `ITEM_SIZES` items on `port` and fetches them in one request.
-    fn fetch_items(port: u16) -> Vec<(usize, DataItem)> {
+    /// Serves `registry` as node 1 on `port` until the returned runtime is dropped.
+    fn serve(port: u16, registry: ExportRegistry) -> tokio::runtime::Runtime {
         let _ = CONCURRENCY_LIMIT.set(4);
-        let registry = ExportRegistry::new(1);
-        let metadata = export_items(&source_context(), &registry);
-
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.spawn(service_loop(port, registry));
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
             thread::sleep(Duration::from_millis(10));
         }
-        let client = HttpRemoteDataClient::new(
-            BTreeMap::from([(1, format!("127.0.0.1:{}", port))]),
-            ExportRegistry::new(0),
-        );
         runtime
-            .block_on(client.resolve_multiple_data(&metadata))
-            .unwrap()
     }
 
-    fn check_items(resolved: &[(usize, DataItem)], is_kvm: bool) {
+    fn client(port: u16) -> TcpRemoteDataClient {
+        TcpRemoteDataClient::new(
+            BTreeMap::from([(1, format!("http://127.0.0.1:{}", port))]),
+            ExportRegistry::new(0),
+        )
+    }
+
+    fn assert_request_failed<T>(result: DandelionResult<T>) {
+        assert!(matches!(
+            result.err().unwrap().error,
+            DandelionError::Multinode(MultinodeError::RequestFailed(_))
+        ));
+    }
+
+    /// Exports `ITEM_SIZES` items on `port` and fetches them in one request.
+    fn fetch_items(port: u16) -> DandelionResult<Vec<(usize, DataItem)>> {
+        let registry = ExportRegistry::new(1);
+        let metadata = export_items(&source_context(), &registry);
+        let runtime = serve(port, registry);
+        runtime.block_on(client(port).resolve_multiple_data(&metadata))
+    }
+
+    /// Checks the content of the first items, and if `is_kvm` is given, the kind of their context.
+    fn check_items(resolved: &[(usize, DataItem)], is_kvm: Option<bool>) {
         let source = source_data();
         let mut source_offset = 0;
         for ((set_index, item), size) in resolved.iter().zip(ITEM_SIZES) {
             let local = item.local_ref().unwrap();
             assert_eq!(*set_index, item.key as usize);
-            assert_eq!(is_kvm, matches!(local.ctx.context, ContextType::Kvm(_)));
+            if let Some(is_kvm) = is_kvm {
+                assert_eq!(is_kvm, matches!(local.ctx.context, ContextType::Kvm(_)));
+            }
             assert_eq!(0, local.pos.offset % MIN_REMAP_ALIGNMENT);
             assert_eq!(size, local.pos.size);
             let mut read_back = vec![0u8; size];
@@ -735,19 +850,86 @@ mod tests {
             assert_eq!(&source[source_offset..source_offset + size], read_back);
             source_offset += size;
         }
-        assert_eq!(ITEM_SIZES.len(), resolved.len());
     }
 
+    /// The io body domain is global, so the tests that fetch run one after the other.
     #[test_log::test]
+    fn remote_data_exchange() {
+        remote_items_are_fetched_into_io_body_domain();
+        errors_keep_the_connection_usable_and_deletes_work();
+        idle_connections_closed_by_the_remote_are_replaced();
+    }
+
     fn remote_items_are_fetched_into_io_body_domain() {
         let domain = KvmMemoryDomain::init(MemoryResource::Anonymous { size: 2 << 20 }).unwrap();
         set_io_body_domain(Arc::new(domain));
-        check_items(&fetch_items(9110), true);
+        check_items(&fetch_items(9110).unwrap(), Some(true));
 
         // leave 4 free pages, fewer than the items need
         let mut filler = io_body_domain().unwrap().acquire_context(2 << 20).unwrap();
         filler.write(0, &vec![0u8; (511 - 4) * PAGE_SIZE]).unwrap();
-        check_items(&fetch_items(9111), false);
+        assert!(matches!(
+            fetch_items(9111).err().unwrap().error,
+            DandelionError::DomainError(DomainError::ReachedCapacity)
+        ));
+    }
+
+    fn errors_keep_the_connection_usable_and_deletes_work() {
+        let registry = ExportRegistry::new(1);
+        let metadata = export_items(&source_context(), &registry);
+        let runtime = serve(9112, registry.clone());
+        let client = client(9112);
+
+        let size = ITEM_SIZES[3];
+        let (context, position) = runtime
+            .block_on(client.resolve_remote_data(RemoteData::new(1, 3, size)))
+            .unwrap();
+        let mut read_back = vec![0u8; size];
+        context.read(position.offset, &mut read_back).unwrap();
+        assert_eq!(
+            source_data()[ITEM_SIZES[..3].iter().sum::<usize>()..],
+            read_back
+        );
+
+        assert_request_failed(
+            runtime.block_on(client.resolve_remote_data(RemoteData::new(1, 9, 1))),
+        );
+        assert_request_failed(runtime.block_on(client.resolve_remote_data(RemoteData::new(
+            1,
+            3,
+            size + 1,
+        ))));
+        runtime.block_on(client.delete_remote_data(1, 3)).unwrap();
+        assert!(registry.fetch_context(3).is_err());
+        assert_request_failed(runtime.block_on(client.delete_remote_data(1, 3)));
+        assert_request_failed(runtime.block_on(client.resolve_multiple_data(&metadata)));
+        check_items(
+            &runtime
+                .block_on(client.resolve_multiple_data(&metadata[..3]))
+                .unwrap(),
+            None,
+        );
+        assert_eq!(1, client.idle_connections.lock().unwrap()[&1].len());
+    }
+
+    fn idle_connections_closed_by_the_remote_are_replaced() {
+        let client_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = client(9113);
+        for _ in 0..2 {
+            let registry = ExportRegistry::new(1);
+            let metadata = export_items(&source_context(), &registry);
+            let server_runtime = serve(9113, registry);
+            let resolved = client_runtime
+                .block_on(client.resolve_multiple_data(&metadata))
+                .unwrap();
+            check_items(&resolved, None);
+            assert_eq!(1, client.idle_connections.lock().unwrap()[&1].len());
+            // closes the idle connection
+            drop(server_runtime);
+        }
     }
 
     #[test]
@@ -756,7 +938,7 @@ mod tests {
         let registry = ExportRegistry::new(0);
         let metadata = export_items(&source, &registry);
         // no data server is configured, so any request would fail
-        let client = HttpRemoteDataClient::new(BTreeMap::new(), registry.clone());
+        let client = TcpRemoteDataClient::new(BTreeMap::new(), registry.clone());
         let resolved =
             futures::executor::block_on(client.resolve_multiple_data(&metadata)).unwrap();
         registry.clear_exported_data();
