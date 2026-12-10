@@ -571,6 +571,10 @@ impl Dispatcher {
 
     /// Runs a metafunction application: the planner on the planner inputs and the metadata of the
     /// data inputs and outputs, then the composition it returns on the data inputs.
+    ///
+    /// The recorder of the application gets `DynamicParsingEnd` once the plan is parsed and two
+    /// children: the planner (traced as `<function_id>::planner`) and the plan (traced as its
+    /// composition name), both with `ShardingStart` set when they are started.
     async fn queue_meta_function(
         &self,
         composition_id: usize,
@@ -587,9 +591,12 @@ impl Dispatcher {
         planner_inputs.push(input_metadata_set(&application.input_names, &data_inputs)?);
         planner_inputs.push(output_metadata_set(&application.output_names)?);
 
-        // planner is executed as normal function
+        // planner is executed as normal function, its trace gets a distinct id so it can be told
+        // apart from the metafunction application it belongs to
+        let planner_trace_id = Arc::new(format!("{}::planner", function_id));
         let planner_recorder =
-            Recorder::new_from_parent(function_id.clone(), planner_inputs.len(), &recorder);
+            Recorder::new_from_parent(planner_trace_id, planner_inputs.len(), &recorder);
+        planner_recorder.set_timestamp_now(Timestamp::ShardingStart);
         let planner_output = self
             .queue_compute_function(
                 composition_id,
@@ -610,21 +617,24 @@ impl Dispatcher {
             &read_composition(&planner_output)?,
             &application,
         )?;
+        recorder.set_timestamp_now(Timestamp::DynamicParsingEnd);
         debug!("Metafunction {} planned {}", function_id, plan_id);
         // the plan inputs returned by the planner are passed to the plan after the data inputs
         let mut plan_inputs = data_inputs;
         plan_inputs.extend(additional_sets(&planner_output, num_additional_sets)?);
+        let plan = Composition::from_template(
+            &plan,
+            self.any_sharding_mode.clone(),
+            &self.function_registry,
+        );
 
         // the composition returned by the planner is executed normally via queue_composition
         let plan_recorder = Recorder::new_from_parent(plan_id, plan_inputs.len(), &recorder);
+        plan_recorder.set_timestamp_now(Timestamp::ShardingStart);
         let result = self
             .queue_composition(
                 composition_id,
-                Composition::from_template(
-                    &plan,
-                    self.any_sharding_mode.clone(),
-                    &self.function_registry,
-                ),
+                plan,
                 plan_inputs,
                 caching,
                 plan_recorder.clone(),
