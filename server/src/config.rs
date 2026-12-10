@@ -219,6 +219,10 @@ pub struct DandelionConfig {
     #[arg(long, env)]
     /// Maximum number of cores to use for system tasks (including IO), when not set get set to the same as the mimium.
     pub max_sys_cores: Option<usize>,
+    /// Additional CPUs for system tasks that are not taken from the compute cores, e.g. "36,37".
+    #[arg(long, env, value_delimiter = ',')]
+    #[serde(default)]
+    pub extra_sys_cpus: Vec<usize>,
     /// Number of concurrent IO requests to run per system core
     #[arg(long, env, default_value_t = DEFAULT_CONCURRENCY_LIMIT)]
     #[serde(default)]
@@ -310,6 +314,7 @@ impl DandelionConfig {
         merge_option!(total_cores);
         merge!(min_sys_cores, DEFAULT_MIN_SYS_CORES);
         merge_option!(max_sys_cores);
+        merge_clone!(extra_sys_cpus, Vec::<usize>::new());
         merge!(io_concurrency, DEFAULT_CONCURRENCY_LIMIT);
         merge_option!(data_concurrency);
         merge!(timestamp_count, DEFAULT_TIMESTAMP_COUNT);
@@ -366,6 +371,22 @@ impl DandelionConfig {
         assert!(self.total_cores.unwrap() >= max_io_cores);
         assert!(max_io_cores >= self.min_sys_cores);
         max_io_cores
+    }
+
+    pub fn get_extra_sys_cpus(&self) -> &[usize] {
+        for cpu in &self.extra_sys_cpus {
+            assert!(
+                *cpu < num_cpus::get(),
+                "Extra system cpu {} does not exist",
+                cpu
+            );
+            assert!(
+                *cpu >= self.total_cores.unwrap(),
+                "Extra system cpu {} is already used as system or compute core",
+                cpu
+            );
+        }
+        &self.extra_sys_cpus
     }
 
     /// TODO depricate as we move to dynamic allocation

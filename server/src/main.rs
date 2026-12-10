@@ -183,8 +183,9 @@ fn main() {
 
     // set the max sys core number
     let max_sys_cores = config.get_max_sys_cores();
+    let extra_sys_cpus = config.get_extra_sys_cpus();
     machine_interface::async_runtime::MAX_SYS_CORES
-        .set(max_sys_cores)
+        .set(max_sys_cores + extra_sys_cpus.len())
         .unwrap();
     let communication_cores = (0..max_sys_cores)
         .map(|core_id| resource_conversion(core_id as u8))
@@ -192,7 +193,7 @@ fn main() {
     // set the min sys core set
     let min_sys_cores = config.get_min_sys_cores();
     let mut core_set = CpuSet::new();
-    for core in 0..min_sys_cores {
+    for core in (0..min_sys_cores).chain(extra_sys_cpus.iter().copied()) {
         core_set.set(core).unwrap();
     }
     machine_interface::async_runtime::MIN_SYS_CORESET
@@ -210,6 +211,7 @@ fn main() {
     info!("core allocation:");
     info!("minimum system cores {}", min_sys_cores);
     info!("maximum system cores {}", max_sys_cores);
+    info!("extra system cpus {:?}", extra_sys_cpus);
     info!("compute cores: {:?}", compute_cores);
 
     // set up dispatcher configuration basics
