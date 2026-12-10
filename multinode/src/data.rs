@@ -395,6 +395,28 @@ impl RemoteDataClient for HttpRemoteDataClient {
             debug_assert!(remote_items
                 .iter()
                 .all(|remote_data| remote_data.node_id == node_id));
+
+            // local items are referenced in place, exported contexts are never modified
+            if node_id == self.local_registry.node_id {
+                let ids = remote_items.iter().map(|item| item.data_id).collect();
+                let exports = self.local_registry.get_multiple_data(ids)?;
+                let resolved_items = metadata
+                    .iter()
+                    .zip(exports)
+                    .map(|((set_index, item), export)| {
+                        let local = LocalData {
+                            ctx: export.context,
+                            pos: export.position,
+                        };
+                        (
+                            *set_index,
+                            DataItem::new_local(item.ident.clone(), item.key, local),
+                        )
+                    })
+                    .collect();
+                return Ok(resolved_items);
+            }
+
             let mut body_data = Vec::with_capacity(remote_items.len() * size_of::<u64>());
             for remote_item in remote_items.iter() {
                 body_data.extend(remote_item.data_id.to_le_bytes());
@@ -652,14 +674,10 @@ mod tests {
             .collect()
     }
 
-    /// Exports `ITEM_SIZES` items on `port` and fetches them in one request.
-    fn fetch_items(port: u16) -> Vec<(usize, DataItem)> {
-        let _ = CONCURRENCY_LIMIT.set(4);
-        let source =
-            Arc::new(ReadOnlyContext::from_boxed(source_data().into_boxed_slice()).unwrap());
-        let registry = ExportRegistry::new(1);
+    /// Exports `ITEM_SIZES` items, back to back in one context, into `registry`.
+    fn export_items(source: &Arc<Context>, registry: &ExportRegistry) -> Vec<(usize, DataItem)> {
         let mut offset = 0;
-        let metadata: Vec<_> = ITEM_SIZES
+        ITEM_SIZES
             .iter()
             .enumerate()
             .map(|(index, &size)| {
@@ -673,7 +691,18 @@ mod tests {
                 let item = DataItem::new(String::new(), index as u32, ItemData::Remote(remote));
                 (index, item)
             })
-            .collect();
+            .collect()
+    }
+
+    fn source_context() -> Arc<Context> {
+        Arc::new(ReadOnlyContext::from_boxed(source_data().into_boxed_slice()).unwrap())
+    }
+
+    /// Exports `ITEM_SIZES` items on `port` and fetches them in one request.
+    fn fetch_items(port: u16) -> Vec<(usize, DataItem)> {
+        let _ = CONCURRENCY_LIMIT.set(4);
+        let registry = ExportRegistry::new(1);
+        let metadata = export_items(&source_context(), &registry);
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -719,5 +748,31 @@ mod tests {
         let mut filler = io_body_domain().unwrap().acquire_context(2 << 20).unwrap();
         filler.write(0, &vec![0u8; (511 - 4) * PAGE_SIZE]).unwrap();
         check_items(&fetch_items(9111), false);
+    }
+
+    #[test]
+    fn local_items_are_referenced_not_fetched() {
+        let source = source_context();
+        let registry = ExportRegistry::new(0);
+        let metadata = export_items(&source, &registry);
+        // no data server is configured, so any request would fail
+        let client = HttpRemoteDataClient::new(BTreeMap::new(), registry.clone());
+        let resolved =
+            futures::executor::block_on(client.resolve_multiple_data(&metadata)).unwrap();
+        registry.clear_exported_data();
+
+        let data = source_data();
+        let mut offset = 0;
+        for ((set_index, item), size) in resolved.iter().zip(ITEM_SIZES) {
+            let local = item.local_ref().unwrap();
+            assert_eq!(*set_index, item.key as usize);
+            assert!(Arc::ptr_eq(&source, &local.ctx));
+            assert_eq!((offset, size), (local.pos.offset, local.pos.size));
+            let mut read_back = vec![0u8; size];
+            local.ctx.read(offset, &mut read_back).unwrap();
+            assert_eq!(&data[offset..offset + size], read_back);
+            offset += size;
+        }
+        assert_eq!(ITEM_SIZES.len(), resolved.len());
     }
 }
