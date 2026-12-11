@@ -156,22 +156,24 @@ impl ExportRegistry {
         Ok(result_data)
     }
 
-    pub fn delete_exported_data(&self, data_id: u64) -> DandelionResult<()> {
-        debug!(
-            "Deleting exported data: node_id={}, data_id={}",
-            self.node_id, data_id
-        );
+    pub fn delete_multiple_data(
+        &self,
+        data_ids: impl IntoIterator<Item = u64>,
+    ) -> DandelionResult<()> {
+        let mut result = Ok(());
         let mut inner = self.inner.lock().unwrap();
-        let Some(_) = inner.data.remove(&data_id) else {
-            return Err(request_error!(format!(
-                "Unknown remote data id {}",
-                data_id
-            )));
-        };
+        for data_id in data_ids {
+            if inner.data.remove(&data_id).is_none() {
+                result = Err(request_error!(format!(
+                    "Unknown remote data id {}",
+                    data_id
+                )));
+            }
+        }
         if inner.data.is_empty() {
             self.empty_notifier.notify_waiters();
         }
-        Ok(())
+        result
     }
 
     /// Deletes exported data when it is still present.
@@ -582,20 +584,28 @@ impl RemoteDataClient for TcpRemoteDataClient {
     fn delete_remote_data(
         &self,
         node_id: u64,
-        data_id: u64,
+        data_ids: Vec<u64>,
     ) -> Pin<Box<dyn Future<Output = DandelionResult<()>> + Send + '_>> {
         trace!(
-            "Deleting remote data: node_id={}, data_id={}",
+            "Deleting remote data: node_id={}, data_ids={:?}",
             node_id,
-            data_id
+            data_ids
         );
         Box::pin(async move {
             if node_id == self.local_registry.node_id {
-                return self.local_registry.delete_exported_data(data_id);
+                return self.local_registry.delete_multiple_data(data_ids);
             }
-            let mut request = request_header(OP_DELETE, 1, DELETE_ENTRY_SIZE);
-            request.extend(data_id.to_le_bytes());
-            self.request(node_id, &request, Vec::new()).await
+            let mut result = Ok(());
+            for batch in data_ids.chunks(MAX_REQUEST_ENTRIES) {
+                let mut request = request_header(OP_DELETE, batch.len(), DELETE_ENTRY_SIZE);
+                for data_id in batch {
+                    request.extend(data_id.to_le_bytes());
+                }
+                if let Err(err) = self.request(node_id, &request, Vec::new()).await {
+                    result = Err(err);
+                }
+            }
+            result
         })
     }
 }
@@ -677,16 +687,11 @@ async fn serve_requests(
             .map(|word| u64::from_le_bytes(*word));
 
         if header[1] == OP_DELETE {
-            let mut failed = None;
-            for data_id in words {
-                if let Err(err) = export_registry.delete_exported_data(data_id) {
-                    failed = Some(err);
-                }
-            }
+            let result = export_registry.delete_multiple_data(words);
             drop(permit);
-            match failed {
-                None => stream.write_all(&[STATUS_OK]).await?,
-                Some(err) => write_error(stream, format!("Delete failed with: {}", err)).await?,
+            match result {
+                Ok(()) => stream.write_all(&[STATUS_OK]).await?,
+                Err(err) => write_error(stream, format!("Delete failed with: {}", err)).await?,
             }
             continue;
         }
@@ -899,9 +904,11 @@ mod tests {
             3,
             size + 1,
         ))));
-        runtime.block_on(client.delete_remote_data(1, 3)).unwrap();
+        runtime
+            .block_on(client.delete_remote_data(1, vec![3]))
+            .unwrap();
         assert!(registry.fetch_context(3).is_err());
-        assert_request_failed(runtime.block_on(client.delete_remote_data(1, 3)));
+        assert_request_failed(runtime.block_on(client.delete_remote_data(1, vec![3])));
         assert_request_failed(runtime.block_on(client.resolve_multiple_data(&metadata)));
         check_items(
             &runtime
@@ -909,6 +916,16 @@ mod tests {
                 .unwrap(),
             None,
         );
+
+        // the unknown id fails the batch, the known ones are still deleted
+        assert_request_failed(runtime.block_on(client.delete_remote_data(1, vec![0, 9, 2])));
+        assert!(registry.fetch_context(0).is_err());
+        assert!(registry.fetch_context(1).is_ok());
+        assert!(registry.fetch_context(2).is_err());
+        runtime
+            .block_on(client.delete_remote_data(1, vec![1]))
+            .unwrap();
+        runtime.block_on(registry.empty());
         assert_eq!(1, client.idle_connections.lock().unwrap()[&1].len());
     }
 

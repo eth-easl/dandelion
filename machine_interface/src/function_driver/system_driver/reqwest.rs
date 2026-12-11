@@ -15,6 +15,8 @@ use futures::{stream::FuturesUnordered, StreamExt};
 use http::{version::Version as HttpVersion, HeaderName, HeaderValue, Method as HttpMethod};
 use log::{debug, error, trace, warn};
 use memcache::Client as MemcachedClient;
+#[cfg(feature = "kvm")]
+use memory::context::ContextType;
 use memory::{
     context::{bytes::BytesContext, read_only::ReadOnlyContext, ContextTrait, MemoryDomain},
     DataSet, ItemData,
@@ -247,47 +249,90 @@ fn parse_request<RequestType: Request>(
     RequestType::from_raw(request_buffer)
 }
 
+/// Passes the frames of a body of `length` bytes to `write`, with the offset of each frame.
+async fn read_frames(
+    response: &mut Response,
+    uri: &str,
+    length: usize,
+    mut write: impl FnMut(usize, &[u8]) -> DandelionResult<()>,
+) -> DandelionResult<()> {
+    let mut written = 0;
+    while let Some(frame) = response.chunk().await.or_else(|err| {
+        warn!("Failed to read HTTP body from {}: {}", uri, err);
+        err_dandelion!(DandelionError::SystemFuncResponseError)
+    })? {
+        if written + frame.len() > length {
+            warn!("HTTP body from {} is longer than {} bytes", uri, length);
+            return err_dandelion!(DandelionError::SystemFuncResponseError);
+        }
+        write(written, &frame)?;
+        written += frame.len();
+    }
+    if written != length {
+        warn!(
+            "HTTP body from {} has {} bytes, expected {}",
+            uri, written, length
+        );
+        return err_dandelion!(DandelionError::SystemFuncResponseError);
+    }
+    Ok(())
+}
+
 /// Writes a body of known length into a context from `domain`, frame by frame.
 async fn read_body_into_domain(
     response: &mut Response,
+    uri: &str,
     length: usize,
     domain: &dyn MemoryDomain,
 ) -> DandelionResult<Context> {
     let mut context = domain.acquire_context(length)?;
-    let mut written = 0;
-    while let Some(frame) = response
-        .chunk()
-        .await
-        .or(err_dandelion!(DandelionError::SystemFuncResponseError))?
-    {
-        if written + frame.len() > length {
-            return err_dandelion!(DandelionError::SystemFuncResponseError);
-        }
-        context.write(written, &frame)?;
-        written += frame.len();
+    #[cfg(feature = "kvm")]
+    if let ContextType::Kvm(kvm) = &mut context.context {
+        kvm.back_with_fresh_pages(length)?;
+        let mut pages = std::collections::VecDeque::from(kvm.page_slices_mut(length)?);
+        read_frames(response, uri, length, |_, mut frame| {
+            while !frame.is_empty() {
+                let page = pages.pop_front().expect("Pages should cover the body");
+                let copied = usize::min(page.len(), frame.len());
+                let (filled, rest) = page.split_at_mut(copied);
+                filled.copy_from_slice(&frame[..copied]);
+                frame = &frame[copied..];
+                if !rest.is_empty() {
+                    pages.push_front(rest);
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        return Ok(context);
     }
-    if written != length {
-        return err_dandelion!(DandelionError::SystemFuncResponseError);
-    }
+    read_frames(response, uri, length, |offset, frame| {
+        context.write(offset, frame)
+    })
+    .await?;
     Ok(context)
 }
 
 /// Keeps the frames as they arrive and puts them into a `BytesContext`.
 async fn read_body_into_bytes_ctx(
     response: &mut Response,
+    uri: &str,
     content_length: Option<usize>,
 ) -> DandelionResult<Context> {
     let mut body_length = 0;
     let mut body = Vec::new();
-    while let Some(frame) = response
-        .chunk()
-        .await
-        .or(err_dandelion!(DandelionError::SystemFuncResponseError))?
-    {
+    while let Some(frame) = response.chunk().await.or_else(|err| {
+        warn!("Failed to read HTTP body from {}: {}", uri, err);
+        err_dandelion!(DandelionError::SystemFuncResponseError)
+    })? {
         body_length += frame.len();
         body.push(frame);
     }
-    if content_length.is_some_and(|length| length != body_length) {
+    if let Some(length) = content_length.filter(|&length| length != body_length) {
+        warn!(
+            "HTTP body from {} has {} bytes, expected {}",
+            uri, body_length, length
+        );
         return err_dandelion!(DandelionError::SystemFuncResponseError);
     }
     Ok(BytesContext::create_context(body, body_length))
@@ -326,8 +371,8 @@ pub(crate) async fn http_request(
     };
     let mut response = match client.execute(request).await {
         Ok(resp) => resp,
-        Err(repsonse_error) => {
-            debug!("response error: {}", repsonse_error);
+        Err(response_error) => {
+            warn!("HTTP request to {} failed: {:?}", uri, response_error);
             return err_dandelion!(DandelionError::SystemFuncResponseError);
         }
     };
@@ -353,9 +398,9 @@ pub(crate) async fn http_request(
 
     let body_context = match (content_length, body_domain) {
         (Some(length), Some(domain)) => {
-            read_body_into_domain(&mut response, length, domain).await?
+            read_body_into_domain(&mut response, &uri, length, domain).await?
         }
-        _ => read_body_into_bytes_ctx(&mut response, content_length).await?,
+        _ => read_body_into_bytes_ctx(&mut response, &uri, content_length).await?,
     };
 
     let header_context = Arc::new(ReadOnlyContext::from_boxed(
@@ -690,7 +735,7 @@ async fn engine_loop(queue: impl EngineWorkQueue + Clone + Send + 'static) -> De
                     match crate::function_driver::system_driver::get_remote_data_client() {
                         Ok(client) => {
                             let result = client
-                                .delete_remote_data(node_id, data_id)
+                                .delete_remote_data(node_id, vec![data_id])
                                 .await
                                 .map(|_| WorkDone::RemoteDeleted);
                             debt.fulfill(result);

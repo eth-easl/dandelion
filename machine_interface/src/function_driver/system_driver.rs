@@ -124,10 +124,11 @@ pub trait RemoteDataClient: Send + Sync {
         metadata: &'meta [(usize, DataItem)],
     ) -> Pin<Box<dyn Future<Output = DandelionResult<Vec<(usize, DataItem)>>> + Send + 'meta>>;
 
+    /// Deletes all `data_ids` on `node_id`, also if some of them fail.
     fn delete_remote_data(
         &self,
         node_id: u64,
-        data_id: u64,
+        data_ids: Vec<u64>,
     ) -> Pin<Box<dyn Future<Output = DandelionResult<()>> + Send + '_>>;
 }
 

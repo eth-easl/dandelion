@@ -21,15 +21,27 @@ use tokio::{
 
 mod frontend;
 
+/// Most deletions sent to the data servers at once.
+const MAX_DELETION_BATCH: usize = 4096;
+
 async fn delete_service_loop(
     mut remote_data_deletion_receiver: mpsc::UnboundedReceiver<(u64, u64)>,
 ) {
-    loop {
-        if let Some((node_id, data_id)) = remote_data_deletion_receiver.recv().await {
+    let mut deletions = Vec::with_capacity(MAX_DELETION_BATCH);
+    while remote_data_deletion_receiver
+        .recv_many(&mut deletions, MAX_DELETION_BATCH)
+        .await
+        > 0
+    {
+        let mut data_ids_per_node: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for (node_id, data_id) in deletions.drain(..) {
+            data_ids_per_node.entry(node_id).or_default().push(data_id);
+        }
+        for (node_id, data_ids) in data_ids_per_node {
             spawn(async move {
                 match get_remote_data_client() {
                     Ok(client) => {
-                        if let Err(err) = client.delete_remote_data(node_id, data_id).await {
+                        if let Err(err) = client.delete_remote_data(node_id, data_ids).await {
                             warn!("Failed to delete remote data: {}", err);
                         }
                     }
@@ -38,7 +50,6 @@ async fn delete_service_loop(
                     }
                 };
             });
-            continue;
         }
     }
 }
