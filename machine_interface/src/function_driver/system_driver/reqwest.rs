@@ -26,11 +26,16 @@ use reqwest::{header::HeaderMap, Client as HttpClient, Response};
 use std::{
     collections::{btree_map::Entry, BTreeMap},
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 use tokio::{
     spawn,
     sync::{OwnedSemaphorePermit, Semaphore},
 };
+
+/// Attempts for GET and HEAD requests that fail before the whole body is received.
+const MAX_HTTP_ATTEMPTS: u32 = 3;
+const HTTP_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 trait Request
 where
@@ -369,6 +374,37 @@ pub(crate) async fn http_request(
             )));
         }
     };
+
+    let idempotent = matches!(*request.method(), HttpMethod::GET | HttpMethod::HEAD);
+    let mut attempt = 1;
+    loop {
+        let attempt_request = request
+            .try_clone()
+            .expect("Requests with a byte body can be cloned");
+        match receive_response(client, attempt_request, &uri, body_domain).await {
+            Err(err)
+                if idempotent
+                    && attempt < MAX_HTTP_ATTEMPTS
+                    && matches!(err.error, DandelionError::SystemFuncResponseError) =>
+            {
+                warn!(
+                    "Retrying HTTP request to {} after attempt {} failed",
+                    uri, attempt
+                );
+                tokio::time::sleep(HTTP_RETRY_DELAY * attempt).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn receive_response(
+    client: &HttpClient,
+    request: reqwest::Request,
+    uri: &str,
+    body_domain: Option<&dyn MemoryDomain>,
+) -> DandelionResult<Vec<Arc<Context>>> {
     let mut response = match client.execute(request).await {
         Ok(resp) => resp,
         Err(response_error) => {
@@ -398,9 +434,9 @@ pub(crate) async fn http_request(
 
     let body_context = match (content_length, body_domain) {
         (Some(length), Some(domain)) => {
-            read_body_into_domain(&mut response, &uri, length, domain).await?
+            read_body_into_domain(&mut response, uri, length, domain).await?
         }
-        _ => read_body_into_bytes_ctx(&mut response, &uri, content_length).await?,
+        _ => read_body_into_bytes_ctx(&mut response, uri, content_length).await?,
     };
 
     let header_context = Arc::new(ReadOnlyContext::from_boxed(
