@@ -323,8 +323,7 @@ impl EngineLoop for KvmLoop {
                 Entry::Vacant(vacant) => {
                     vacant.insert((
                         PageType::Page,
-                        // the page lives in the context's overlay, which drops before its memory
-                        unsafe { Page::new(physical, &kvm_context.backing_memory) },
+                        Page::new(physical, kvm_context.backing_memory.clone()),
                     ));
                 }
                 // if the overlay had an entry, check if the ownership still matches, if not overwrite the entry
@@ -335,8 +334,7 @@ impl EngineLoop for KvmLoop {
                         PageType::CoW if owned => {
                             occupied.insert((
                                 PageType::Page,
-                                // the page lives in the context's overlay, which drops before its memory
-                                unsafe { Page::new(physical, &kvm_context.backing_memory) },
+                                Page::new(physical, kvm_context.backing_memory.clone()),
                             ));
                         }
                         // otherwise is cow and still not owned or was alreay owned, sanity check that it has stil same address

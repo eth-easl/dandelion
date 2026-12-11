@@ -32,10 +32,9 @@ use std::{
         BTreeMap,
     },
     fmt::Debug,
-    mem::ManuallyDrop,
     num::NonZeroUsize,
     ops::Deref,
-    ptr::{self, NonNull},
+    ptr::{self},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
@@ -54,24 +53,23 @@ pub enum PageType {
 }
 
 struct PageInner {
+    /// 0 once the page was taken out with `into_physical`; the root page is never handed out.
     physical_addr: u64,
-    backing_memory: NonNull<Memory>,
+    backing_memory: Arc<Memory>,
 }
-
-// The backing memory is only accessed through atomics or by the page's owner.
-unsafe impl Send for PageInner {}
-unsafe impl Sync for PageInner {}
 
 impl PageInner {
     /// Takes the physical address without returning the page to the free lists.
-    fn into_physical(self) -> u64 {
-        ManuallyDrop::new(self).physical_addr
+    fn into_physical(mut self) -> u64 {
+        std::mem::take(&mut self.physical_addr)
     }
 }
 
 impl Drop for PageInner {
     fn drop(&mut self) {
-        unsafe { self.backing_memory.as_ref() }.return_pages(&[self.physical_addr]);
+        if self.physical_addr != 0 {
+            self.backing_memory.return_pages(&[self.physical_addr]);
+        }
     }
 }
 
@@ -90,13 +88,11 @@ pub struct Page {
 
 // TODO implement as_slice or something to directly get the mutable slice of the backing page
 impl Page {
-    /// # Safety
-    /// `backing_memory` must outlive the page and all its clones.
-    pub unsafe fn new(physical_addr: u64, backing_memory: &Memory) -> Self {
+    pub fn new(physical_addr: u64, backing_memory: Arc<Memory>) -> Self {
         Self {
             inner: Arc::new(PageInner {
                 physical_addr,
-                backing_memory: NonNull::from(backing_memory),
+                backing_memory,
             }),
         }
     }
@@ -105,12 +101,7 @@ impl Page {
         let page_start = **self as usize;
         unsafe {
             core::slice::from_raw_parts_mut(
-                self.inner
-                    .backing_memory
-                    .as_ref()
-                    .slice
-                    .as_ptr()
-                    .add(page_start) as *mut u64,
+                self.inner.backing_memory.slice.as_ptr().add(page_start) as *mut u64,
                 PAGE_SIZE / size_of::<u64>(),
             )
         }
@@ -205,21 +196,19 @@ impl Memory {
     }
 
     /// Takes a free page, preferring the free list for `address`.
-    /// The caller must drop the page before the last reference to this memory.
-    fn take_page(&self, address: usize) -> DandelionResult<Page> {
+    fn take_page(self: &Arc<Self>, address: usize) -> DandelionResult<Page> {
         let mut physical = [0];
         self.pop_pages(address, &mut physical)?;
-        Ok(unsafe { Page::new(physical[0], self) })
+        Ok(Page::new(physical[0], self.clone()))
     }
 
     /// Takes `count` free pages at once, or none if there are not enough.
-    /// The caller must drop the pages before the last reference to this memory.
-    fn take_pages(&self, address: usize, count: usize) -> DandelionResult<Vec<Page>> {
+    fn take_pages(self: &Arc<Self>, address: usize, count: usize) -> DandelionResult<Vec<Page>> {
         let mut physical = vec![0; count];
         self.pop_pages(address, &mut physical)?;
         Ok(physical
             .into_iter()
-            .map(|page| unsafe { Page::new(page, self) })
+            .map(|page| Page::new(page, self.clone()))
             .collect())
     }
 
@@ -290,10 +279,7 @@ impl Drop for KvmContext {
 
 impl KvmContext {
     /// Takes a free page, preferring the free list for `address`.
-    ///
-    /// # Safety
-    /// The page must be dropped before the last reference to this context's backing memory.
-    pub unsafe fn get_page(&self, address: usize) -> DandelionResult<Page> {
+    pub fn get_page(&self, address: usize) -> DandelionResult<Page> {
         self.backing_memory.take_page(address)
     }
 
@@ -966,7 +952,7 @@ fn check_can_get_pages() {
     let expected_number_pages = size / PAGE_SIZE - 1;
     let mut pages = Vec::with_capacity(expected_number_pages);
     for _ in 0..expected_number_pages {
-        pages.push(unsafe { kvm_context.get_page(0) }.unwrap())
+        pages.push(kvm_context.get_page(0).unwrap())
     }
     drop(pages);
 
@@ -976,7 +962,7 @@ fn check_can_get_pages() {
     let mut pages = Vec::with_capacity(expected_number_pages);
     for _ in 0..expected_number_pages {
         // use different offset to check it does not only work with the initial one
-        pages.push(unsafe { kvm_context.get_page(3 * PAGE_SIZE) }.unwrap())
+        pages.push(kvm_context.get_page(3 * PAGE_SIZE).unwrap())
     }
     drop(pages);
 }
