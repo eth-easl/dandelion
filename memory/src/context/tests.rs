@@ -217,7 +217,7 @@ fn transfer_item(
     item_size: usize,
     destination_index: usize,
     expect_result: DandelionResult<()>,
-) {
+) -> Context {
     source
         .write(offset, &vec![BYTEPATTERN; item_size])
         .expect("Writing should succeed");
@@ -233,7 +233,7 @@ fn transfer_item(
         &mut destination,
         &Arc::new(source),
         destination_index,
-        8,
+        128,
         &ContextDataItem {
             ident: String::from(""),
             data: crate::Position {
@@ -245,7 +245,7 @@ fn transfer_item(
     );
     assert_eq!(transfer_error, expect_result);
     if expect_result.is_err() {
-        return;
+        return destination;
     }
     // check transfer success
     assert!(destination_index < destination.content.len());
@@ -261,6 +261,7 @@ fn transfer_item(
         .read(read_offset, &mut read_buffer)
         .expect("Context should be readable at item position");
     assert_eq!(vec![BYTEPATTERN; item_size], read_buffer);
+    destination
 }
 
 fn write_after_transfer(mut source: Context, mut destination: Context, chunck_size: usize) {
@@ -702,3 +703,40 @@ use super::mmu::MmuMemoryDomain as mmuType;
 domainTests!(mmu; mmuType; MemoryResource::Shared { size: (2<<22) }; DEFAULT_CHUNK_SIZE);
 #[cfg(feature = "mmu")]
 systemsDomainTests!(mmu_system; mmuType; MemoryResource::Shared { size: (2<<22)});
+
+/// Transfers a 5 page item at `offset`, returns the destination offset and the number of remapped pages.
+#[cfg(feature = "kvm")]
+fn kvm_transfer_item_at(offset: usize) -> (usize, usize) {
+    let domain = init_domain::<kvmType>(MemoryResource::Anonymous { size: (2 << 22) });
+    let source = domain.acquire_context(1 << 20).unwrap();
+    let destination = domain.acquire_context(1 << 20).unwrap();
+    let destination = transfer_item(source, destination, offset, 5 * page_size, 0, Ok(()));
+    let ContextType::Kvm(kvm_context) = &destination.context else {
+        panic!("Should get a kvm context");
+    };
+    let remapped_pages = kvm_context
+        .overlay
+        .values()
+        .filter(|(page_type, _)| matches!(page_type, super::kvm::PageType::CoW))
+        .count();
+    let destination_offset = destination.content[0].as_ref().unwrap().items[0]
+        .data
+        .offset;
+    (destination_offset, remapped_pages)
+}
+
+#[cfg(feature = "kvm")]
+#[test]
+fn item_aligned_to_16_is_remapped_not_copied() {
+    let (offset, remapped_pages) = kvm_transfer_item_at(3 * page_size + 48);
+    assert_eq!(48, offset % page_size);
+    assert_eq!(4, remapped_pages);
+}
+
+#[cfg(feature = "kvm")]
+#[test]
+fn item_aligned_below_16_is_copied_to_aligned_offset() {
+    let (offset, remapped_pages) = kvm_transfer_item_at(3 * page_size + 8);
+    assert_eq!(0, offset % 128);
+    assert_eq!(0, remapped_pages);
+}

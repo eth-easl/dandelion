@@ -92,12 +92,16 @@ pub fn should_io_take(
     active_fetch_count: usize,
     local_cores: usize,
     idle_compute_cores: usize,
+    has_remote_nodes: bool,
 ) -> bool {
-    // additionally want to prevent fetching, if there is remote data and no local core is idle
-    // always take it if there are idle cores, only prefetch if it is prefetching via IO, not from other nodes
-    idle_compute_cores > 0
-        || (compute_pending + active_fetch_count < PREFETCH_PER_CORE * local_cores
-            && element_data.remote_data.is_empty())
+    // always take it if there are idle cores
+    if idle_compute_cores > 0 {
+        return true;
+    }
+
+    // otherwise, only prefetch remote data if no other node could take the work and fetch the data itself
+    compute_pending + active_fetch_count < PREFETCH_PER_CORE * local_cores
+        && (element_data.remote_data.is_empty() || !has_remote_nodes)
 }
 
 /// Selects work items from the local queues to hand off to a remote node,
@@ -196,4 +200,24 @@ pub fn get_work_for_remote(
     }
 
     functions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_data_is_prefetched_only_if_no_remote_node_could_take_the_work() {
+        let element = IOElementData {
+            remote_data: BTreeMap::from([(0, 100)]),
+            total_input_size: 100,
+        };
+
+        assert!(!should_io_take(&element, 0, 0, 4, 0, true));
+        assert!(should_io_take(&element, 0, 0, 4, 0, false));
+        // prefetching stays limited to one per core
+        assert!(!should_io_take(&element, 2, 2, 4, 0, false));
+        // idle cores always get work
+        assert!(should_io_take(&element, 2, 2, 4, 1, true));
+    }
 }

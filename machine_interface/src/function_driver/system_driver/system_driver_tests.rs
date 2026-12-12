@@ -224,3 +224,185 @@ mod reqwest_io {
     // use memory::context::mmap::MmapMemoryDomain as domain;
     driverTests!(reqwest_io; EngineType::System; ComputeResource::CPU(1));
 }
+
+#[cfg(feature = "kvm")]
+mod kvm_body_domain {
+    use crate::{function_driver::system_driver::reqwest::http_request, Position};
+    use dandelion_commons::{DandelionError, DandelionResult, DomainError};
+    use memory::context::{
+        kvm::{KvmMemoryDomain, PageType, PAGE_SIZE},
+        read_only::ReadOnlyContext,
+        transfer_memory, Context, ContextTrait, ContextType, MemoryDomain, MemoryResource,
+    };
+    use std::sync::Arc;
+
+    const PATTERN_SIZE: usize = 100_003;
+
+    fn fetch_pattern(port: u16, domain: &dyn MemoryDomain) -> DandelionResult<Arc<Context>> {
+        let request = format!("GET http://127.0.0.1:{}/get_pattern HTTP/1.1", port).into_bytes();
+        let request_size = request.len();
+        let request_context =
+            Arc::new(ReadOnlyContext::from_boxed(request.into_boxed_slice()).unwrap());
+        let mut contexts = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(http_request(
+                &reqwest::Client::new(),
+                Position {
+                    offset: 0,
+                    size: request_size,
+                },
+                request_context,
+                Some(domain),
+            ))?;
+        Ok(contexts.pop().unwrap())
+    }
+
+    fn expected_pattern() -> Vec<u8> {
+        (0..PATTERN_SIZE).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test_log::test]
+    fn test_http_body_in_kvm_domain() {
+        let port = 9003;
+        let _server = super::HttpServer::start(port);
+        let domain = KvmMemoryDomain::init(MemoryResource::Anonymous { size: 16 << 20 }).unwrap();
+        let body = &fetch_pattern(port, domain.as_ref()).unwrap();
+
+        let expected = expected_pattern();
+        assert!(matches!(body.context, ContextType::Kvm(_)));
+        assert_eq!(PATTERN_SIZE, body.size());
+        let mut read_back = vec![0u8; PATTERN_SIZE];
+        body.read(0, &mut read_back).unwrap();
+        assert_eq!(expected, read_back);
+
+        // full pages are remapped into the function context, the tail is copied
+        let mut function_context = domain.acquire_context(1 << 20).unwrap();
+        let destination_offset = 4 * PAGE_SIZE;
+        transfer_memory(
+            &mut function_context,
+            body,
+            destination_offset,
+            0,
+            PATTERN_SIZE,
+        )
+        .unwrap();
+        let ContextType::Kvm(kvm_context) = &function_context.context else {
+            panic!("Should get a kvm context");
+        };
+        let remapped_pages = kvm_context
+            .overlay
+            .values()
+            .filter(|(page_type, _)| matches!(page_type, PageType::CoW))
+            .count();
+        assert_eq!(PATTERN_SIZE / PAGE_SIZE, remapped_pages);
+        let mut read_back = vec![0u8; PATTERN_SIZE];
+        function_context
+            .read(destination_offset, &mut read_back)
+            .unwrap();
+        assert_eq!(expected, read_back);
+    }
+
+    #[test_log::test]
+    fn test_http_body_fails_when_domain_is_full() {
+        let port = 9004;
+        let _server = super::HttpServer::start(port);
+        let domain = KvmMemoryDomain::init(MemoryResource::Anonymous { size: 2 << 20 }).unwrap();
+        // leave 10 free pages, fewer than the body needs
+        let mut filler = domain.acquire_context(2 << 20).unwrap();
+        filler.write(0, &vec![0u8; (511 - 10) * PAGE_SIZE]).unwrap();
+
+        assert!(matches!(
+            fetch_pattern(port, domain.as_ref()).err().unwrap().error,
+            DandelionError::DomainError(DomainError::ReachedCapacity)
+        ));
+    }
+}
+
+mod http_retry {
+    use crate::{function_driver::system_driver::reqwest::http_request, Position};
+    use dandelion_commons::{DandelionError, DandelionResult};
+    use memory::context::{read_only::ReadOnlyContext, ContextTrait};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    const BODY: &[u8] = b"0123456789";
+    const FULL: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789";
+    const SHORT: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n012";
+
+    /// Answers one connection with each of `responses`, then sends `method` to the server and
+    /// returns the body and the number of connections that were answered.
+    fn request(
+        port: u16,
+        method: &str,
+        responses: &[&'static [u8]],
+    ) -> (DandelionResult<Vec<u8>>, usize) {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let responses = responses.to_vec();
+        let server = thread::spawn(move || {
+            let mut answered = 0;
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request).unwrap();
+                stream.write_all(response).unwrap();
+                answered += 1;
+            }
+            answered
+        });
+
+        let request = format!("{} http://127.0.0.1:{}/ HTTP/1.1", method, port).into_bytes();
+        let size = request.len();
+        let context =
+            std::sync::Arc::new(ReadOnlyContext::from_boxed(request.into_boxed_slice()).unwrap());
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(http_request(
+                &reqwest::Client::new(),
+                Position { offset: 0, size },
+                context,
+                None,
+            ))
+            .map(|contexts| {
+                let mut body = vec![0u8; contexts[1].size()];
+                contexts[1].read(0, &mut body).unwrap();
+                body
+            });
+        (result, server.join().unwrap())
+    }
+
+    fn assert_response_error(result: DandelionResult<Vec<u8>>) {
+        assert!(matches!(
+            result.err().unwrap().error,
+            DandelionError::SystemFuncResponseError
+        ));
+    }
+
+    #[test_log::test]
+    fn test_http_get_is_retried_until_the_body_is_complete() {
+        let (body, answered) = request(9005, "GET", &[SHORT, SHORT, FULL]);
+        assert_eq!(BODY, body.unwrap());
+        assert_eq!(3, answered);
+    }
+
+    #[test_log::test]
+    fn test_http_get_fails_after_the_last_attempt() {
+        let (body, answered) = request(9006, "GET", &[SHORT, SHORT, SHORT]);
+        assert_response_error(body);
+        assert_eq!(3, answered);
+    }
+
+    #[test_log::test]
+    fn test_http_post_is_not_retried() {
+        let (body, answered) = request(9007, "POST", &[SHORT]);
+        assert_response_error(body);
+        assert_eq!(1, answered);
+    }
+}

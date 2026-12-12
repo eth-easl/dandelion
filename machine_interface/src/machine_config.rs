@@ -110,7 +110,13 @@ pub fn get_available_domains(
             }
             #[cfg(feature = "kvm")]
             DomainType::Kvm => {
-                Arc::new(memory::context::kvm::KvmMemoryDomain::init(resource).unwrap())
+                let has_memory = matches!(resource, MemoryResource::Anonymous { size } if size > 0);
+                let domain: Arc<Box<dyn MemoryDomain>> =
+                    Arc::new(memory::context::kvm::KvmMemoryDomain::init(resource).unwrap());
+                if has_memory {
+                    crate::function_driver::system_driver::set_io_body_domain(domain.clone());
+                }
+                domain
             }
             #[cfg(feature = "mmu")]
             DomainType::Process => {

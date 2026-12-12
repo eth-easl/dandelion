@@ -21,15 +21,27 @@ use tokio::{
 
 mod frontend;
 
+/// Most deletions sent to the data servers at once.
+const MAX_DELETION_BATCH: usize = 4096;
+
 async fn delete_service_loop(
     mut remote_data_deletion_receiver: mpsc::UnboundedReceiver<(u64, u64)>,
 ) {
-    loop {
-        if let Some((node_id, data_id)) = remote_data_deletion_receiver.recv().await {
+    let mut deletions = Vec::with_capacity(MAX_DELETION_BATCH);
+    while remote_data_deletion_receiver
+        .recv_many(&mut deletions, MAX_DELETION_BATCH)
+        .await
+        > 0
+    {
+        let mut data_ids_per_node: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for (node_id, data_id) in deletions.drain(..) {
+            data_ids_per_node.entry(node_id).or_default().push(data_id);
+        }
+        for (node_id, data_ids) in data_ids_per_node {
             spawn(async move {
                 match get_remote_data_client() {
                     Ok(client) => {
-                        if let Err(err) = client.delete_remote_data(node_id, data_id).await {
+                        if let Err(err) = client.delete_remote_data(node_id, data_ids).await {
                             warn!("Failed to delete remote data: {}", err);
                         }
                     }
@@ -38,7 +50,6 @@ async fn delete_service_loop(
                     }
                 };
             });
-            continue;
         }
     }
 }
@@ -183,8 +194,9 @@ fn main() {
 
     // set the max sys core number
     let max_sys_cores = config.get_max_sys_cores();
+    let extra_sys_cpus = config.get_extra_sys_cpus();
     machine_interface::async_runtime::MAX_SYS_CORES
-        .set(max_sys_cores)
+        .set(max_sys_cores + extra_sys_cpus.len())
         .unwrap();
     let communication_cores = (0..max_sys_cores)
         .map(|core_id| resource_conversion(core_id as u8))
@@ -192,7 +204,7 @@ fn main() {
     // set the min sys core set
     let min_sys_cores = config.get_min_sys_cores();
     let mut core_set = CpuSet::new();
-    for core in 0..min_sys_cores {
+    for core in (0..min_sys_cores).chain(extra_sys_cpus.iter().copied()) {
         core_set.set(core).unwrap();
     }
     machine_interface::async_runtime::MIN_SYS_CORESET
@@ -210,6 +222,7 @@ fn main() {
     info!("core allocation:");
     info!("minimum system cores {}", min_sys_cores);
     info!("maximum system cores {}", max_sys_cores);
+    info!("extra system cpus {:?}", extra_sys_cpus);
     info!("compute cores: {:?}", compute_cores);
 
     // set up dispatcher configuration basics
@@ -413,7 +426,7 @@ fn main() {
             data_server_port,
             export_registry.clone(),
         ));
-        set_remote_data_client(Arc::new(multinode::data::HttpRemoteDataClient::new(
+        set_remote_data_client(Arc::new(multinode::data::TcpRemoteDataClient::new(
             data_server_urls,
             export_registry,
         )));

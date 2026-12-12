@@ -20,6 +20,13 @@ class BasicHandler(BaseHTTPRequestHandler):
         elif self.path == '/get_large':
             message = 'a' * 8192
             self._send_response(message)
+        elif self.path == '/get_pattern':
+            data = bytes(i % 251 for i in range(100003))
+            self.send_response(200)
+            self.send_header('Content-type', 'application/octet-stream')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
         elif self.path == "/matrix":
             self.send_response(200)
             self.send_header('Content-type', 'text/plain')

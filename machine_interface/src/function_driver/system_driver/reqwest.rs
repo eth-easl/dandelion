@@ -1,7 +1,7 @@
 use crate::{
     function_driver::{
         functions::{Function, FunctionConfig},
-        system_driver::{get_remote_data_client, IoData, SystemFunction},
+        system_driver::{get_remote_data_client, io_body_domain, IoData, SystemFunction},
         ComputeResource, Driver, EngineWorkQueue, WorkDone, WorkToDo,
     },
     promise::Debt,
@@ -15,20 +15,27 @@ use futures::{stream::FuturesUnordered, StreamExt};
 use http::{version::Version as HttpVersion, HeaderName, HeaderValue, Method as HttpMethod};
 use log::{debug, error, trace, warn};
 use memcache::Client as MemcachedClient;
+#[cfg(feature = "kvm")]
+use memory::context::ContextType;
 use memory::{
-    context::{bytes::BytesContext, read_only::ReadOnlyContext, ContextTrait},
+    context::{bytes::BytesContext, read_only::ReadOnlyContext, ContextTrait, MemoryDomain},
     DataSet, ItemData,
 };
 use memory::{data::LocalData, Context, DataItem};
-use reqwest::{header::HeaderMap, Client as HttpClient};
+use reqwest::{header::HeaderMap, Client as HttpClient, Response};
 use std::{
     collections::{btree_map::Entry, BTreeMap},
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 use tokio::{
     spawn,
     sync::{OwnedSemaphorePermit, Semaphore},
 };
+
+/// Attempts for GET and HEAD requests that fail before the whole body is received.
+const MAX_HTTP_ATTEMPTS: u32 = 3;
+const HTTP_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 trait Request
 where
@@ -247,10 +254,100 @@ fn parse_request<RequestType: Request>(
     RequestType::from_raw(request_buffer)
 }
 
-async fn http_request(
+/// Passes the frames of a body of `length` bytes to `write`, with the offset of each frame.
+async fn read_frames(
+    response: &mut Response,
+    uri: &str,
+    length: usize,
+    mut write: impl FnMut(usize, &[u8]) -> DandelionResult<()>,
+) -> DandelionResult<()> {
+    let mut written = 0;
+    while let Some(frame) = response.chunk().await.or_else(|err| {
+        warn!("Failed to read HTTP body from {}: {}", uri, err);
+        err_dandelion!(DandelionError::SystemFuncResponseError)
+    })? {
+        if written + frame.len() > length {
+            warn!("HTTP body from {} is longer than {} bytes", uri, length);
+            return err_dandelion!(DandelionError::SystemFuncResponseError);
+        }
+        write(written, &frame)?;
+        written += frame.len();
+    }
+    if written != length {
+        warn!(
+            "HTTP body from {} has {} bytes, expected {}",
+            uri, written, length
+        );
+        return err_dandelion!(DandelionError::SystemFuncResponseError);
+    }
+    Ok(())
+}
+
+/// Writes a body of known length into a context from `domain`, frame by frame.
+async fn read_body_into_domain(
+    response: &mut Response,
+    uri: &str,
+    length: usize,
+    domain: &dyn MemoryDomain,
+) -> DandelionResult<Context> {
+    let mut context = domain.acquire_context(length)?;
+    #[cfg(feature = "kvm")]
+    if let ContextType::Kvm(kvm) = &mut context.context {
+        kvm.back_with_fresh_pages(length)?;
+        let mut pages = std::collections::VecDeque::from(kvm.page_slices_mut(length)?);
+        read_frames(response, uri, length, |_, mut frame| {
+            while !frame.is_empty() {
+                let page = pages.pop_front().expect("Pages should cover the body");
+                let copied = usize::min(page.len(), frame.len());
+                let (filled, rest) = page.split_at_mut(copied);
+                filled.copy_from_slice(&frame[..copied]);
+                frame = &frame[copied..];
+                if !rest.is_empty() {
+                    pages.push_front(rest);
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        return Ok(context);
+    }
+    read_frames(response, uri, length, |offset, frame| {
+        context.write(offset, frame)
+    })
+    .await?;
+    Ok(context)
+}
+
+/// Keeps the frames as they arrive and puts them into a `BytesContext`.
+async fn read_body_into_bytes_ctx(
+    response: &mut Response,
+    uri: &str,
+    content_length: Option<usize>,
+) -> DandelionResult<Context> {
+    let mut body_length = 0;
+    let mut body = Vec::new();
+    while let Some(frame) = response.chunk().await.or_else(|err| {
+        warn!("Failed to read HTTP body from {}: {}", uri, err);
+        err_dandelion!(DandelionError::SystemFuncResponseError)
+    })? {
+        body_length += frame.len();
+        body.push(frame);
+    }
+    if let Some(length) = content_length.filter(|&length| length != body_length) {
+        warn!(
+            "HTTP body from {} has {} bytes, expected {}",
+            uri, body_length, length
+        );
+        return err_dandelion!(DandelionError::SystemFuncResponseError);
+    }
+    Ok(BytesContext::create_context(body, body_length))
+}
+
+pub(crate) async fn http_request(
     client: &HttpClient,
     position: Position,
     context: Arc<Context>,
+    body_domain: Option<&dyn MemoryDomain>,
 ) -> DandelionResult<Vec<Arc<Context>>> {
     let HttpRequest {
         method,
@@ -277,10 +374,41 @@ async fn http_request(
             )));
         }
     };
+
+    let idempotent = matches!(*request.method(), HttpMethod::GET | HttpMethod::HEAD);
+    let mut attempt = 1;
+    loop {
+        let attempt_request = request
+            .try_clone()
+            .expect("Requests with a byte body can be cloned");
+        match receive_response(client, attempt_request, &uri, body_domain).await {
+            Err(err)
+                if idempotent
+                    && attempt < MAX_HTTP_ATTEMPTS
+                    && matches!(err.error, DandelionError::SystemFuncResponseError) =>
+            {
+                warn!(
+                    "Retrying HTTP request to {} after attempt {} failed",
+                    uri, attempt
+                );
+                tokio::time::sleep(HTTP_RETRY_DELAY * attempt).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn receive_response(
+    client: &HttpClient,
+    request: reqwest::Request,
+    uri: &str,
+    body_domain: Option<&dyn MemoryDomain>,
+) -> DandelionResult<Vec<Arc<Context>>> {
     let mut response = match client.execute(request).await {
         Ok(resp) => resp,
-        Err(repsonse_error) => {
-            debug!("response error: {}", repsonse_error);
+        Err(response_error) => {
+            warn!("HTTP request to {} failed: {:?}", uri, response_error);
             return err_dandelion!(DandelionError::SystemFuncResponseError);
         }
     };
@@ -304,32 +432,18 @@ async fn http_request(
         preamble.push_str(&format!("{}:{}\n", key, value.to_str().unwrap()));
     }
 
-    let mut body_length = 0;
-    let mut body = Vec::new();
-    loop {
-        match response.chunk().await {
-            Ok(Some(frame)) => {
-                body_length += frame.len();
-                body.push(frame)
-            }
-            Ok(None) => break,
-            Err(_) => return err_dandelion!(DandelionError::SystemFuncResponseError),
+    let body_context = match (content_length, body_domain) {
+        (Some(length), Some(domain)) => {
+            read_body_into_domain(&mut response, uri, length, domain).await?
         }
-    }
-
-    if let Some(content_len) = content_length {
-        if content_len != body_length {
-            return err_dandelion!(DandelionError::SystemFuncResponseError);
-        }
-    }
+        _ => read_body_into_bytes_ctx(&mut response, uri, content_length).await?,
+    };
 
     let header_context = Arc::new(ReadOnlyContext::from_boxed(
         preamble.into_bytes().into_boxed_slice(),
     )?);
 
-    let body_context = Arc::new(BytesContext::create_context(body, body_length));
-
-    Ok(vec![header_context, body_context])
+    Ok(vec![header_context, Arc::new(body_context)])
 }
 
 async fn memcached_request(
@@ -439,7 +553,10 @@ pub(crate) async fn resolve_io_item(
                 }
             };
             match init_io.function {
-                SystemFunction::HTTP => http_request(client, input.pos, input.ctx).await,
+                SystemFunction::HTTP => {
+                    let body_domain = io_body_domain().map(|domain| domain.as_ref().as_ref());
+                    http_request(client, input.pos, input.ctx, body_domain).await
+                }
                 SystemFunction::MEMCACHED => memcached_request(input.pos, input.ctx).await,
             }
         })
@@ -569,7 +686,11 @@ pub static CONCURRENCY_LIMIT: OnceLock<usize> = OnceLock::new();
 
 async fn engine_loop(queue: impl EngineWorkQueue + Clone + Send + 'static) -> Debt {
     log::debug!("Reqwest engine Init");
-    let http_client = HttpClient::new();
+    // use rustls-tls to remove zero-filling hyper's whole read buffer before every TLS read
+    let http_client = HttpClient::builder()
+        .tls_backend_rustls()
+        .build()
+        .expect("Should be able to build the HTTP client");
 
     let concurrency_limit = CONCURRENCY_LIMIT.get_or_init(|| DEFAULT_CONCURRENCY_LIMIT);
     let semaphore = Arc::new(Semaphore::new(*concurrency_limit));
@@ -650,7 +771,7 @@ async fn engine_loop(queue: impl EngineWorkQueue + Clone + Send + 'static) -> De
                     match crate::function_driver::system_driver::get_remote_data_client() {
                         Ok(client) => {
                             let result = client
-                                .delete_remote_data(node_id, data_id)
+                                .delete_remote_data(node_id, vec![data_id])
                                 .await
                                 .map(|_| WorkDone::RemoteDeleted);
                             debt.fulfill(result);

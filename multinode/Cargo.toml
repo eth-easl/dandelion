@@ -11,13 +11,10 @@ memory = { path = "../memory" }
 dandelion_commons = { path = "../dandelion_commons" }
 machine_interface = { path = "../machine_interface" }
 dispatcher = { path = "../dispatcher" }
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "net", "io-util"] }
 futures = "0.3.32"
 prost = "0.14.1"
 log = "0.4.20"
-reqwest = { version = "0.12" }
-hyper = { version = "1.2", features = ["server", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

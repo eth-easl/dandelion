@@ -30,6 +30,7 @@ pub fn should_io_take(
     active_fetch_count: usize,
     local_cores: usize,
     _idle_compute_cores: usize,
+    _has_remote_nodes: bool,
 ) -> bool {
     compute_pending + active_fetch_count < PREFETCH_PER_CORE * local_cores
 }
