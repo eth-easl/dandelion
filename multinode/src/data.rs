@@ -42,10 +42,7 @@ use machine_interface::{
 use prost::bytes;
 #[cfg(feature = "exactly-once")]
 use prost::Message;
-#[cfg(any(
-    feature = "exactly-once",
-    all(feature = "checkpointed-at-least-once", feature = "timestamp")
-))]
+#[cfg(feature = "at-least-once")]
 use std::collections::HashMap;
 #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
 use std::collections::HashSet;
@@ -148,6 +145,7 @@ enum IoResolveWireResponse {
     Failed(String),
     Retry,
     InputLost(String),
+    Unavailable(String),
 }
 
 #[cfg(feature = "exactly-once")]
@@ -267,12 +265,23 @@ async fn run_io_commit_task<T: Send + 'static>(
         .unwrap_or_else(|_| Err(export_registry_error("I/O commit task stopped")))
 }
 
-#[cfg(feature = "exactly-once")]
-struct IoNodeSession {
+#[cfg(feature = "at-least-once")]
+struct NodeSession {
     incarnation: u64,
     token: u64,
-    connected: bool,
+    queue_lost: bool,
+    // I/O stays connected until queued completions have drained.
+    #[cfg(feature = "exactly-once")]
+    io_connected: bool,
+    #[cfg(feature = "exactly-once")]
     expired: bool,
+}
+
+#[cfg(feature = "exactly-once")]
+impl NodeSession {
+    fn can_finish(&self, incarnation: u64) -> bool {
+        self.io_connected && self.incarnation == incarnation
+    }
 }
 
 /// Formats an I/O identity for `EO-AUDIT` log lines. The exactly-once dedup benchmark
@@ -462,6 +471,9 @@ fn encode_io_resolve_response(response: &IoResolveWireResponse) -> Vec<u8> {
         IoResolveWireResponse::InputLost(error) => {
             io_resolve_response::Response::InputLost(error.clone())
         }
+        IoResolveWireResponse::Unavailable(error) => {
+            io_resolve_response::Response::Unavailable(error.clone())
+        }
     };
     crate::proto::IoResolveResponse {
         response: Some(response),
@@ -515,6 +527,9 @@ fn decode_io_resolve_response(bytes: &[u8]) -> Result<IoResolveWireResponse, Str
         Some(io_resolve_response::Response::Retry(_)) => Ok(IoResolveWireResponse::Retry),
         Some(io_resolve_response::Response::InputLost(error)) => {
             Ok(IoResolveWireResponse::InputLost(error))
+        }
+        Some(io_resolve_response::Response::Unavailable(error)) => {
+            Ok(IoResolveWireResponse::Unavailable(error))
         }
         None => Err("I/O resolve response missing oneof".to_string()),
     }
@@ -612,8 +627,9 @@ async fn registry_resolution_response(
             let _ = replay.wait_for(|complete| *complete).await;
             IoResolveWireResponse::Retry
         }
-        // hold this request until the winner publishes.
         RegistryIoResolution::Wait(mut receiver) => loop {
+            // Subscribe first to avoid missing a disconnect.
+            let mut disconnects = registry.io_node_disconnects.subscribe();
             if let Some(outcome) = receiver.borrow().clone() {
                 break match outcome {
                     SharedIoResult::Completed(outputs) => match outputs.get(set_index).cloned() {
@@ -627,10 +643,21 @@ async fn registry_resolution_response(
                     SharedIoResult::Retry => IoResolveWireResponse::Retry,
                 };
             }
-            if receiver.changed().await.is_err() {
-                break IoResolveWireResponse::Failed(
-                    "I/O resolution owner stopped before completion".to_string(),
-                );
+            if let Some(node_id) = registry.unavailable_io_holder(&key.id) {
+                break IoResolveWireResponse::Unavailable(format!(
+                    "I/O claim holder node {} is disconnected",
+                    node_id
+                ));
+            }
+            tokio::select! {
+                changed = receiver.changed() => {
+                    if changed.is_err() {
+                        break IoResolveWireResponse::Failed(
+                            "I/O resolution owner stopped before completion".to_string(),
+                        );
+                    }
+                }
+                _ = disconnects.changed() => {}
             }
         },
     })
@@ -782,10 +809,54 @@ const DURABLE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// A data request that stalls is treated like an unreachable node, so that a fetch is retried.
 const DATA_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const DATA_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const UNREACHABLE_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Allow one probe per unreachable node per interval.
+#[derive(Default)]
+struct UnreachableNodes(Mutex<std::collections::HashMap<u64, std::time::Instant>>);
+
+impl UnreachableNodes {
+    fn may_try(&self, node_id: u64, lost: bool) -> bool {
+        let mut nodes = self.0.lock().unwrap();
+        let now = std::time::Instant::now();
+        match nodes.get_mut(&node_id) {
+            None if lost => {
+                nodes.insert(
+                    node_id,
+                    now + DATA_CONNECT_TIMEOUT + UNREACHABLE_PROBE_INTERVAL,
+                );
+                true
+            }
+            None => true,
+            Some(retry_at) if now >= *retry_at => {
+                *retry_at = now + DATA_CONNECT_TIMEOUT + UNREACHABLE_PROBE_INTERVAL;
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn unreachable(&self, node_id: u64) {
+        self.0.lock().unwrap().insert(
+            node_id,
+            std::time::Instant::now() + UNREACHABLE_PROBE_INTERVAL,
+        );
+    }
+
+    fn reached(&self, node_id: u64) {
+        self.0.lock().unwrap().remove(&node_id);
+    }
+}
 
 /// Whether a failed fetch of a stored output may succeed once its node has recovered.
 fn durable_fetch_retryable(status: reqwest::StatusCode) -> bool {
-    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    matches!(
+        status,
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+            | reqwest::StatusCode::TOO_MANY_REQUESTS
+    )
 }
 #[cfg(feature = "at-least-once")]
 const DURABLE_SIZE_HEADER: &str = "x-dandelion-durable-size";
@@ -1439,8 +1510,8 @@ struct ExportRegistryInner {
     io_resolutions: HashMap<IoRequestId, IoResolutionState>,
     #[cfg(feature = "exactly-once")]
     cancelled_io_runs: HashSet<dandelion_commons::RunId>,
-    #[cfg(feature = "exactly-once")]
-    io_node_sessions: HashMap<u64, IoNodeSession>,
+    #[cfg(feature = "at-least-once")]
+    node_sessions: HashMap<u64, NodeSession>,
     #[cfg(feature = "exactly-once")]
     next_io_claim_id: u64,
     #[cfg(feature = "exactly-once")]
@@ -1463,6 +1534,8 @@ pub struct ExportRegistry {
     durable_io_lock: Arc<AsyncMutex<()>>,
     #[cfg(feature = "exactly-once")]
     io_replay_complete: Arc<watch::Sender<bool>>,
+    #[cfg(feature = "exactly-once")]
+    io_node_disconnects: Arc<watch::Sender<u64>>,
 }
 
 impl ExportRegistry {
@@ -1489,8 +1562,8 @@ impl ExportRegistry {
                 io_resolutions: HashMap::new(),
                 #[cfg(feature = "exactly-once")]
                 cancelled_io_runs: HashSet::new(),
-                #[cfg(feature = "exactly-once")]
-                io_node_sessions: HashMap::new(),
+                #[cfg(feature = "at-least-once")]
+                node_sessions: HashMap::new(),
                 #[cfg(feature = "exactly-once")]
                 next_io_claim_id: 1,
                 #[cfg(feature = "exactly-once")]
@@ -1506,6 +1579,8 @@ impl ExportRegistry {
             durable_io_lock: Arc::new(AsyncMutex::new(())),
             #[cfg(feature = "exactly-once")]
             io_replay_complete: Arc::new(watch::Sender::new(true)),
+            #[cfg(feature = "exactly-once")]
+            io_node_disconnects: Arc::new(watch::Sender::new(0)),
         }
     }
 
@@ -1549,8 +1624,8 @@ impl ExportRegistry {
                 io_resolutions: HashMap::new(),
                 #[cfg(feature = "exactly-once")]
                 cancelled_io_runs: HashSet::new(),
-                #[cfg(feature = "exactly-once")]
-                io_node_sessions: HashMap::new(),
+                #[cfg(feature = "at-least-once")]
+                node_sessions: HashMap::new(),
                 #[cfg(feature = "exactly-once")]
                 next_io_claim_id: 1,
                 #[cfg(feature = "exactly-once")]
@@ -1568,6 +1643,8 @@ impl ExportRegistry {
             durable_io_lock: Arc::new(AsyncMutex::new(())),
             #[cfg(feature = "exactly-once")]
             io_replay_complete: Arc::new(watch::Sender::new(true)),
+            #[cfg(feature = "exactly-once")]
+            io_node_disconnects: Arc::new(watch::Sender::new(0)),
         };
         #[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
         registry.resume_io_completion_cleanup().await;
@@ -1634,7 +1711,7 @@ impl ExportRegistry {
                 "I/O invocation was cancelled".to_string(),
             ));
         }
-        if let Some(session) = inner.io_node_sessions.get(&requester_node_id) {
+        if let Some(session) = inner.node_sessions.get(&requester_node_id) {
             if session.incarnation != requester_incarnation || session.expired {
                 return Ok(RegistryIoResolution::Failed(
                     "I/O requester is no longer connected to the owner".to_string(),
@@ -2050,35 +2127,68 @@ impl ExportRegistry {
         }
     }
 
-    /// Returns the queue session and the worker incarnation superseded by this connection.
-    #[cfg(feature = "exactly-once")]
-    pub(crate) fn io_node_connected(&self, node_id: u64, incarnation: u64) -> (u64, Option<u64>) {
+    #[cfg(feature = "at-least-once")]
+    pub(crate) fn node_connected(&self, node_id: u64, incarnation: u64) -> (u64, Option<u64>) {
         let mut inner = self.inner.lock().unwrap();
-        let session = inner
-            .io_node_sessions
-            .entry(node_id)
-            .or_insert(IoNodeSession {
+        let previous = inner.node_sessions.get(&node_id);
+        let token = previous.map_or(1, |session| session.token + 1);
+        let previous_incarnation = previous
+            .map(|session| session.incarnation)
+            .filter(|&old| old != incarnation);
+        inner.node_sessions.insert(
+            node_id,
+            NodeSession {
                 incarnation,
-                token: 0,
-                connected: false,
+                token,
+                queue_lost: false,
+                #[cfg(feature = "exactly-once")]
+                io_connected: true,
+                #[cfg(feature = "exactly-once")]
                 expired: false,
-            });
-        let previous_incarnation =
-            (session.incarnation != incarnation).then_some(session.incarnation);
-        session.incarnation = incarnation;
-        session.token += 1;
-        session.connected = true;
-        session.expired = false;
-        (session.token, previous_incarnation)
+            },
+        );
+        drop(inner);
+        // A new incarnation can connect before the old connection closes.
+        #[cfg(feature = "exactly-once")]
+        if previous_incarnation.is_some() {
+            self.io_node_disconnects
+                .send_modify(|disconnects| *disconnects += 1);
+        }
+        (token, previous_incarnation)
+    }
+
+    #[cfg(feature = "at-least-once")]
+    pub(crate) fn node_lost(&self, node_id: u64, token: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(session) = inner.node_sessions.get_mut(&node_id) {
+            if session.token == token {
+                session.queue_lost = true;
+            }
+        }
+    }
+
+    #[cfg(feature = "at-least-once")]
+    fn is_node_lost(&self, node_id: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .node_sessions
+            .get(&node_id)
+            .is_some_and(|session| session.queue_lost)
+    }
+
+    #[cfg(not(feature = "at-least-once"))]
+    fn is_node_lost(&self, _node_id: u64) -> bool {
+        false
     }
 
     #[cfg(feature = "exactly-once")]
     pub(crate) fn complete_io_replay(&self, node_id: u64, token: u64) {
         let mut inner = self.inner.lock().unwrap();
         let Some(session) = inner
-            .io_node_sessions
+            .node_sessions
             .get(&node_id)
-            .filter(|session| session.connected && session.token == token)
+            .filter(|session| session.io_connected && session.token == token)
         else {
             return;
         };
@@ -2111,12 +2221,31 @@ impl ExportRegistry {
     #[cfg(feature = "exactly-once")]
     pub fn io_node_disconnected(&self, node_id: u64, token: u64) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        match inner.io_node_sessions.get_mut(&node_id) {
+        match inner.node_sessions.get_mut(&node_id) {
             Some(session) if session.token == token => {
-                session.connected = false;
+                session.io_connected = false;
+                self.io_node_disconnects
+                    .send_modify(|disconnects| *disconnects += 1);
                 true
             }
             _ => false,
+        }
+    }
+
+    #[cfg(feature = "exactly-once")]
+    fn unavailable_io_holder(&self, id: &IoRequestId) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        match inner.io_resolutions.get(id) {
+            Some(IoResolutionState::Running {
+                node_id,
+                incarnation,
+                ..
+            }) if *node_id != self.node_id => inner
+                .node_sessions
+                .get(node_id)
+                .filter(|session| !session.can_finish(*incarnation))
+                .map(|_| *node_id),
+            _ => None,
         }
     }
 
@@ -2125,8 +2254,8 @@ impl ExportRegistry {
     pub fn expire_io_node(&self, node_id: u64, token: u64) {
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
-        match inner.io_node_sessions.get_mut(&node_id) {
-            Some(session) if session.token == token && !session.connected => {
+        match inner.node_sessions.get_mut(&node_id) {
+            Some(session) if session.token == token && !session.io_connected => {
                 session.expired = true;
             }
             _ => return,
@@ -3107,6 +3236,7 @@ pub struct HttpRemoteDataClient {
     client: reqwest::Client,
     /// Separate from `client`, whose /resolve requests wait for the winner without a timeout.
     data_client: reqwest::Client,
+    unreachable_nodes: UnreachableNodes,
 }
 
 impl HttpRemoteDataClient {
@@ -3114,13 +3244,29 @@ impl HttpRemoteDataClient {
         Self {
             node_map,
             local_registry,
-            client: reqwest::Client::new(),
-            data_client: reqwest::Client::builder()
+            client: Self::with_peer_failure_detection(reqwest::Client::builder())
+                .build()
+                .expect("Failed to build the I/O coordination client"),
+            data_client: Self::with_peer_failure_detection(reqwest::Client::builder())
                 .connect_timeout(DATA_CONNECT_TIMEOUT)
                 .read_timeout(DATA_READ_TIMEOUT)
                 .build()
                 .expect("Failed to build the remote data client"),
+            unreachable_nodes: UnreachableNodes::default(),
         }
+    }
+
+    #[cfg(feature = "at-least-once")]
+    fn with_peer_failure_detection(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        builder
+            .tcp_keepalive(std::time::Duration::from_secs(5))
+            .tcp_keepalive_interval(std::time::Duration::from_secs(2))
+            .tcp_keepalive_retries(3)
+    }
+
+    #[cfg(not(feature = "at-least-once"))]
+    fn with_peer_failure_detection(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        builder
     }
 
     fn remote_data_url(&self, node_id: u64) -> DandelionResult<String> {
@@ -3165,12 +3311,22 @@ impl HttpRemoteDataClient {
     }
 }
 
-impl RemoteDataClient for HttpRemoteDataClient {
-    fn local_node_id(&self) -> u64 {
-        self.local_registry.node_id
-    }
+// Parking requires stable input positions across retries.
+const CAN_PARK: bool = cfg!(any(
+    feature = "checkpointed-at-least-once",
+    feature = "exactly-once"
+));
 
-    fn resolve_remote_data(
+fn retries_in_place(error: &dandelion_commons::DError) -> bool {
+    !CAN_PARK
+        && matches!(
+            error.error,
+            DandelionError::Multinode(MultinodeError::NodeUnavailable(_))
+        )
+}
+
+impl HttpRemoteDataClient {
+    fn fetch_remote_data_once(
         &self,
         data: RemoteData,
     ) -> Pin<Box<dyn Future<Output = DandelionResult<(Arc<Context>, Position)>> + Send + '_>> {
@@ -3192,68 +3348,69 @@ impl RemoteDataClient for HttpRemoteDataClient {
                 data.data_id, data.incarnation
             ));
             let durable = is_durable_data_id(data.data_id);
-            let (size, body) = 'retry: loop {
-                let mut response = match self.data_client.get(&url).send().await {
-                    Ok(response) => response,
+            let unavailable = |reason: String| {
+                debug!(
+                    "Node {} cannot serve durable data {} yet: {}",
+                    data.node_id, data.data_id, reason
+                );
+                dandelion_err!(DandelionError::Multinode(MultinodeError::NodeUnavailable(
+                    format!("node {}: {}", data.node_id, reason)
+                )))
+            };
+            if durable
+                && !self
+                    .unreachable_nodes
+                    .may_try(data.node_id, self.local_registry.is_node_lost(data.node_id))
+            {
+                return Err(unavailable("not reachable".to_string()));
+            }
+            let mut response = match self.data_client.get(&url).send().await {
+                Ok(response) => {
+                    self.unreachable_nodes.reached(data.node_id);
+                    response
+                }
+                Err(err) if durable => {
+                    self.unreachable_nodes.unreachable(data.node_id);
+                    return Err(unavailable(err.to_string()));
+                }
+                Err(err) => {
+                    return err_dandelion!(DandelionError::Multinode(MultinodeError::DataLost(
+                        err.to_string()
+                    )));
+                }
+            };
+            if durable && durable_fetch_retryable(response.status()) {
+                return Err(unavailable(response.status().to_string()));
+            }
+            if !response.status().is_success() {
+                let lost = !durable || response.status() == reqwest::StatusCode::NOT_FOUND;
+                let status = response.status().to_string();
+                return err_dandelion!(DandelionError::Multinode(if lost {
+                    MultinodeError::DataLost(status)
+                } else {
+                    MultinodeError::RequestFailed(status)
+                }));
+            }
+            let mut size = 0;
+            let mut body = Vec::new();
+            loop {
+                match response.chunk().await {
+                    Ok(Some(frame)) => {
+                        size += frame.len();
+                        body.push(frame)
+                    }
+                    Ok(None) => break,
                     Err(err) if durable => {
-                        debug!(
-                            "Waiting for node {} to recover durable data {}: {}",
-                            data.node_id, data.data_id, err
-                        );
-                        tokio::time::sleep(DURABLE_FETCH_RETRY_INTERVAL).await;
-                        continue;
+                        self.unreachable_nodes.unreachable(data.node_id);
+                        return Err(unavailable(err.to_string()));
                     }
                     Err(err) => {
-                        return err_dandelion!(DandelionError::Multinode(
-                            MultinodeError::DataLost(err.to_string())
-                        ));
-                    }
-                };
-                if durable && durable_fetch_retryable(response.status()) {
-                    debug!(
-                        "Node {} could not serve durable data {} yet, retrying: {}",
-                        data.node_id,
-                        data.data_id,
-                        response.status()
-                    );
-                    tokio::time::sleep(DURABLE_FETCH_RETRY_INTERVAL).await;
-                    continue;
-                }
-                if !response.status().is_success() {
-                    let lost = !durable || response.status() == reqwest::StatusCode::NOT_FOUND;
-                    let status = response.status().to_string();
-                    return err_dandelion!(DandelionError::Multinode(if lost {
-                        MultinodeError::DataLost(status)
-                    } else {
-                        MultinodeError::RequestFailed(status)
-                    }));
-                }
-                let mut size = 0;
-                let mut body = Vec::new();
-                loop {
-                    match response.chunk().await {
-                        Ok(Some(frame)) => {
-                            size += frame.len();
-                            body.push(frame)
-                        }
-                        Ok(None) => break,
-                        Err(err) if durable => {
-                            debug!(
-                                "Durable data fetch from node {} was interrupted, retrying: {}",
-                                data.node_id, err
-                            );
-                            tokio::time::sleep(DURABLE_FETCH_RETRY_INTERVAL).await;
-                            continue 'retry;
-                        }
-                        Err(err) => {
-                            return err_dandelion!(DandelionError::Multinode(
-                                MultinodeError::DataLost(err.to_string())
-                            ))
-                        }
+                        return err_dandelion!(DandelionError::Multinode(MultinodeError::DataLost(
+                            err.to_string()
+                        )))
                     }
                 }
-                break (size, body);
-            };
+            }
             trace!("Finished resolving remote data");
             // make sure data is only dropped once we have resolved it
             drop(data);
@@ -3267,7 +3424,7 @@ impl RemoteDataClient for HttpRemoteDataClient {
         })
     }
 
-    fn resolve_multiple_data<'meta>(
+    fn fetch_multiple_data_once<'meta>(
         &'meta self,
         metadata: &'meta mut Vec<(usize, DataItem)>,
         remote_items: Vec<RemoteData>,
@@ -3286,69 +3443,67 @@ impl RemoteDataClient for HttpRemoteDataClient {
             let durable = remote_items
                 .iter()
                 .all(|item| is_durable_data_id(item.data_id));
-            let (size, body) = 'retry: loop {
-                let mut response = match self.data_client.get(&url).body(body_data.clone()).send().await
-                {
-                    Ok(response) => response,
+            let unavailable = |reason: String| {
+                debug!("Node {} cannot serve durable data yet: {}", node_id, reason);
+                dandelion_err!(DandelionError::Multinode(MultinodeError::NodeUnavailable(
+                    format!("node {}: {}", node_id, reason)
+                )))
+            };
+            if durable
+                && !self
+                    .unreachable_nodes
+                    .may_try(node_id, self.local_registry.is_node_lost(node_id))
+            {
+                return Err(unavailable("not reachable".to_string()));
+            }
+            let mut response = match self.data_client.get(&url).body(body_data).send().await {
+                Ok(response) => {
+                    self.unreachable_nodes.reached(node_id);
+                    response
+                }
+                Err(err) if durable => {
+                    self.unreachable_nodes.unreachable(node_id);
+                    return Err(unavailable(err.to_string()));
+                }
+                Err(err) => {
+                    return err_dandelion!(DandelionError::Multinode(MultinodeError::DataLost(
+                        err.to_string()
+                    )));
+                }
+            };
+            if durable && durable_fetch_retryable(response.status()) {
+                return Err(unavailable(response.status().to_string()));
+            }
+            if !response.status().is_success() {
+                let lost = !durable || response.status() == reqwest::StatusCode::NOT_FOUND;
+                let status = response.status().to_string();
+                return err_dandelion!(DandelionError::Multinode(if lost {
+                    MultinodeError::DataLost(status)
+                } else {
+                    MultinodeError::RequestFailed(status)
+                }));
+            }
+
+            let mut size = 0;
+            let mut body = Vec::new();
+            loop {
+                match response.chunk().await {
+                    Ok(Some(frame)) => {
+                        size += frame.len();
+                        body.push(frame)
+                    }
+                    Ok(None) => break,
                     Err(err) if durable => {
-                        debug!(
-                            "Waiting for node {} to recover durable data: {}",
-                            node_id, err
-                        );
-                        tokio::time::sleep(DURABLE_FETCH_RETRY_INTERVAL).await;
-                        continue;
+                        self.unreachable_nodes.unreachable(node_id);
+                        return Err(unavailable(err.to_string()));
                     }
                     Err(err) => {
-                        return err_dandelion!(DandelionError::Multinode(
-                            MultinodeError::DataLost(err.to_string())
-                        ));
-                    }
-                };
-                if durable && durable_fetch_retryable(response.status()) {
-                    debug!(
-                        "Node {} could not serve durable data yet, retrying: {}",
-                        node_id,
-                        response.status()
-                    );
-                    tokio::time::sleep(DURABLE_FETCH_RETRY_INTERVAL).await;
-                    continue;
-                }
-                if !response.status().is_success() {
-                    let lost = !durable || response.status() == reqwest::StatusCode::NOT_FOUND;
-                    let status = response.status().to_string();
-                    return err_dandelion!(DandelionError::Multinode(if lost {
-                        MultinodeError::DataLost(status)
-                    } else {
-                        MultinodeError::RequestFailed(status)
-                    }));
-                }
-
-                let mut size = 0;
-                let mut body = Vec::new();
-                loop {
-                    match response.chunk().await {
-                        Ok(Some(frame)) => {
-                            size += frame.len();
-                            body.push(frame)
-                        }
-                        Ok(None) => break,
-                        Err(err) if durable => {
-                            debug!(
-                                "Durable data fetch from node {} was interrupted, retrying: {}",
-                                node_id, err
-                            );
-                            tokio::time::sleep(DURABLE_FETCH_RETRY_INTERVAL).await;
-                            continue 'retry;
-                        }
-                        Err(err) => {
-                            return err_dandelion!(DandelionError::Multinode(
-                                MultinodeError::DataLost(err.to_string())
-                            ))
-                        }
+                        return err_dandelion!(DandelionError::Multinode(MultinodeError::DataLost(
+                            err.to_string()
+                        )))
                     }
                 }
-                break (size, body);
-            };
+            }
             trace!("Finished resolving remote data");
             // make sure data is only dropped once we have resolved it
             drop(remote_items);
@@ -3367,6 +3522,48 @@ impl RemoteDataClient for HttpRemoteDataClient {
                 ContextType::Bytes(Box::new(BytesContext::new(body))),
                 size,
             )))
+        })
+    }
+}
+
+impl RemoteDataClient for HttpRemoteDataClient {
+    fn local_node_id(&self) -> u64 {
+        self.local_registry.node_id
+    }
+
+    fn resolve_remote_data(
+        &self,
+        data: RemoteData,
+    ) -> Pin<Box<dyn Future<Output = DandelionResult<(Arc<Context>, Position)>> + Send + '_>> {
+        Box::pin(async move {
+            loop {
+                match self.fetch_remote_data_once(data.clone()).await {
+                    Err(error) if retries_in_place(&error) => {
+                        tokio::time::sleep(DURABLE_FETCH_RETRY_INTERVAL).await
+                    }
+                    result => return result,
+                }
+            }
+        })
+    }
+
+    fn resolve_multiple_data<'meta>(
+        &'meta self,
+        metadata: &'meta mut Vec<(usize, DataItem)>,
+        remote_items: Vec<RemoteData>,
+    ) -> Pin<Box<dyn Future<Output = DandelionResult<Arc<Context>>> + Send + 'meta>> {
+        Box::pin(async move {
+            loop {
+                match self
+                    .fetch_multiple_data_once(&mut *metadata, remote_items.clone())
+                    .await
+                {
+                    Err(error) if retries_in_place(&error) => {
+                        tokio::time::sleep(DURABLE_FETCH_RETRY_INTERVAL).await
+                    }
+                    result => return result,
+                }
+            }
         })
     }
 
@@ -3397,29 +3594,28 @@ impl RemoteDataClient for HttpRemoteDataClient {
             ));
 
             let durable = is_durable_data_id(data.data_id);
-            loop {
-                let response = match self.data_client.delete(&url).send().await {
-                    Ok(response) => response,
+            // Cleanup marks exports released once deletion returns.
+            let response = loop {
+                match self.data_client.delete(&url).send().await {
+                    Ok(response) => break response,
                     Err(err) if durable => {
                         debug!(
                             "Waiting for node {} to recover before deleting durable data {}: {}",
                             data.node_id, data.data_id, err
                         );
                         tokio::time::sleep(DURABLE_FETCH_RETRY_INTERVAL).await;
-                        continue;
                     }
                     Err(err) => {
                         return err_dandelion!(DandelionError::Multinode(
                             MultinodeError::ConnectionFailed(err.to_string())
                         ));
                     }
-                };
-                if !response.status().is_success() {
-                    return err_dandelion!(DandelionError::Multinode(
-                        MultinodeError::RequestFailed(response.status().to_string())
-                    ));
                 }
-                break;
+            };
+            if !response.status().is_success() {
+                return err_dandelion!(DandelionError::Multinode(MultinodeError::RequestFailed(
+                    response.status().to_string()
+                )));
             }
             Ok(())
         })
@@ -3689,6 +3885,11 @@ impl RemoteDataClient for HttpRemoteDataClient {
                     return err_dandelion!(DandelionError::Multinode(MultinodeError::DataLost(
                         error
                     )))
+                }
+                IoResolveWireResponse::Unavailable(error) => {
+                    return err_dandelion!(DandelionError::Multinode(
+                        MultinodeError::NodeUnavailable(error)
+                    ))
                 }
                 IoResolveWireResponse::Retry => unreachable!("retry responses are handled above"),
             })
@@ -4746,6 +4947,21 @@ mod incarnation_tests {
     use super::test_server::spawn_test_data_server;
     use super::*;
 
+    #[cfg(feature = "at-least-once")]
+    #[test]
+    fn late_disconnect_does_not_mark_a_reconnected_node_lost() {
+        let registry = ExportRegistry::new(1);
+        let (old, _) = registry.node_connected(2, 1);
+        let (new, previous) = registry.node_connected(2, 1);
+        assert_eq!(previous, None);
+        registry.node_lost(2, old);
+        assert!(!registry.is_node_lost(2));
+        registry.node_lost(2, new);
+        assert!(registry.is_node_lost(2));
+        registry.node_connected(2, 2);
+        assert!(!registry.is_node_lost(2));
+    }
+
     fn insert_bytes(registry: &ExportRegistry, bytes: &[u8]) -> RemoteData {
         let item = DataItem {
             ident: "item".to_string(),
@@ -4779,7 +4995,7 @@ mod incarnation_tests {
     }
 
     #[tokio::test]
-    async fn durable_fetch_retries_server_errors_and_fails_on_bad_requests() {
+    async fn durable_fetch_reports_unavailable_node_and_fails_on_bad_requests() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -4805,19 +5021,187 @@ mod incarnation_tests {
         );
         let data = RemoteData::durable(2, DURABLE_DATA_ID_START);
 
+        let error = remote_client
+            .fetch_remote_data_once(data.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.error,
+            DandelionError::Multinode(MultinodeError::NodeUnavailable(_))
+        ));
+
         let (context, position) = remote_client
-            .resolve_remote_data(data.clone())
+            .fetch_remote_data_once(data.clone())
             .await
             .unwrap();
         let mut bytes = vec![0; position.size];
         context.read(position.offset, &mut bytes).unwrap();
         assert_eq!(b"abc".to_vec(), bytes);
 
+        let error = remote_client
+            .fetch_remote_data_once(data)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.error,
+            DandelionError::Multinode(MultinodeError::RequestFailed(_))
+        ));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn lost_node_gets_one_probe_and_other_fetches_fail_fast() {
+        let nodes = UnreachableNodes::default();
+        assert!(nodes.may_try(2, true));
+        assert!(!nodes.may_try(2, true));
+        assert!(!nodes.may_try(2, false));
+        assert!(nodes.may_try(3, false));
+        nodes.reached(2);
+        assert!(nodes.may_try(2, false));
+    }
+
+    #[tokio::test]
+    async fn durable_fetch_parks_or_waits_on_temporary_errors_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabc",
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request).await.unwrap();
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let remote_client = HttpRemoteDataClient::new(
+            BTreeMap::from([(2, address.to_string())]),
+            ExportRegistry::new(1),
+        );
+        let data = RemoteData::durable(2, DURABLE_DATA_ID_START);
+
+        if CAN_PARK {
+            let error = remote_client
+                .resolve_remote_data(data.clone())
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error.error,
+                DandelionError::Multinode(MultinodeError::NodeUnavailable(_))
+            ));
+        }
+        let (_, position) = remote_client
+            .resolve_remote_data(data.clone())
+            .await
+            .unwrap();
+        assert_eq!(3, position.size);
+
         let error = remote_client.resolve_remote_data(data).await.unwrap_err();
         assert!(matches!(
             error.error,
             DandelionError::Multinode(MultinodeError::RequestFailed(_))
         ));
+        server.await.unwrap();
+    }
+
+    #[cfg(feature = "at-least-once")]
+    #[tokio::test]
+    async fn durable_delete_waits_for_a_down_node() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let remote_client = Arc::new(HttpRemoteDataClient::new(
+            BTreeMap::from([(2, address.to_string())]),
+            ExportRegistry::new(1),
+        ));
+
+        let delete = {
+            let remote_client = remote_client.clone();
+            tokio::spawn(async move {
+                remote_client
+                    .delete_remote_data(RemoteData::durable(2, DURABLE_DATA_ID_START))
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!delete.is_finished());
+
+        let listener = TcpListener::bind(address).await.unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), delete)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn durable_fetch_fails_fast_while_a_node_is_unreachable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let remote_client = HttpRemoteDataClient::new(
+            BTreeMap::from([(2, address.to_string())]),
+            ExportRegistry::new(1),
+        );
+        let data = RemoteData::durable(2, DURABLE_DATA_ID_START);
+        remote_client.unreachable_nodes.unreachable(2);
+
+        let error = remote_client
+            .fetch_remote_data_once(data.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.error,
+            DandelionError::Multinode(MultinodeError::NodeUnavailable(_))
+        ));
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request).await.unwrap();
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabc",
+                    )
+                    .await
+                    .unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        tokio::time::sleep(UNREACHABLE_PROBE_INTERVAL).await;
+        for _ in 0..2 {
+            let (_, position) = remote_client
+                .fetch_remote_data_once(data.clone())
+                .await
+                .unwrap();
+            assert_eq!(3, position.size);
+        }
         server.await.unwrap();
     }
 
@@ -4955,6 +5339,42 @@ mod tests {
             identifier: "request".to_string(),
             item_key: 3,
         }
+    }
+
+    #[cfg(feature = "exactly-once")]
+    #[tokio::test]
+    async fn restarted_holder_connecting_first_wakes_claim_waiters() {
+        let registry = ExportRegistry::new(1);
+        let key = coordination_key();
+        registry.node_connected(2, 1);
+        registry.node_connected(3, 1);
+        assert!(matches!(
+            registry
+                .begin_io_resolution_from_node(key.clone(), 0, 2, 1, None)
+                .unwrap(),
+            RegistryIoResolution::Execute(None, _)
+        ));
+        let resolution = registry
+            .begin_io_resolution_from_node(key.clone(), 0, 3, 1, None)
+            .unwrap();
+        assert!(matches!(resolution, RegistryIoResolution::Wait(_)));
+        let waiter = {
+            let registry = registry.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                registry_resolution_response(&registry, key, resolution, 0).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+
+        registry.node_connected(2, 2);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(response, IoResolveWireResponse::Unavailable(_)));
     }
 
     async fn submitted_coordination_key() -> IoRequest {
@@ -5574,7 +5994,7 @@ mod tests {
             _ => panic!("second worker should wait"),
         };
 
-        let (session, _) = registry.io_node_connected(2, 1);
+        let (session, _) = registry.node_connected(2, 1);
         assert!(registry.io_node_disconnected(2, session));
         registry.expire_io_node(2, session);
         old_waiter.changed().await.unwrap();
@@ -5592,6 +6012,52 @@ mod tests {
                 .unwrap(),
             RegistryIoResolution::Wait(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn waiters_park_while_the_claim_holder_is_disconnected() {
+        let registry = ExportRegistry::new(1);
+        let key = coordination_key();
+        let (session, _) = registry.node_connected(2, 1);
+        assert!(matches!(
+            registry
+                .begin_io_resolution_from_node(key.clone(), 0, 2, 1, None)
+                .unwrap(),
+            RegistryIoResolution::Execute(None, _)
+        ));
+        let wait_in_background = |requester: u64| {
+            let registry = registry.clone();
+            let key = key.clone();
+            let resolution = registry
+                .begin_io_resolution_from_node(key.clone(), 0, requester, 1, None)
+                .unwrap();
+            tokio::spawn(async move {
+                registry_resolution_response(&registry, key, resolution, 0).await
+            })
+        };
+
+        let waiter = wait_in_background(3);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        registry.node_lost(2, session);
+        assert!(registry.is_node_lost(2));
+        assert_eq!(registry.unavailable_io_holder(&key.id), None);
+        assert!(!waiter.is_finished());
+        assert!(registry.io_node_disconnected(2, session));
+        assert!(matches!(
+            waiter.await.unwrap().unwrap(),
+            IoResolveWireResponse::Unavailable(_)
+        ));
+
+        assert!(matches!(
+            wait_in_background(4).await.unwrap().unwrap(),
+            IoResolveWireResponse::Unavailable(_)
+        ));
+
+        registry.node_connected(2, 1);
+        let waiter = wait_in_background(4);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        waiter.abort();
     }
 
     #[tokio::test]
@@ -5628,7 +6094,7 @@ mod tests {
             owner.begin_io_resolution(key.clone(), 0, None).unwrap(),
             RegistryIoResolution::WaitForReplay(_)
         ));
-        let (session, _) = owner.io_node_connected(worker.node_id, worker.incarnation);
+        let (session, _) = owner.node_connected(worker.node_id, worker.incarnation);
         let journal = worker.pending_io_completion_records();
         assert_eq!(journal.len(), 1);
         assert_eq!(
@@ -5651,14 +6117,19 @@ mod tests {
     fn restarted_worker_keeps_old_claim_until_journal_replay() {
         let owner = ExportRegistry::new(1);
         let key = coordination_key();
-        owner.io_node_connected(2, 1);
+        let (old, _) = owner.node_connected(2, 1);
         assert!(matches!(
             owner
                 .begin_io_resolution_from_node(key.clone(), 0, 2, 1, None)
                 .unwrap(),
             RegistryIoResolution::Execute(_, _)
         ));
-        let (restarted, _) = owner.io_node_connected(2, 2);
+        let (restarted, previous) = owner.node_connected(2, 2);
+        assert_eq!(previous, Some(1));
+        owner.node_lost(2, old);
+        assert!(!owner.is_node_lost(2));
+        assert!(!owner.io_node_disconnected(2, old));
+        owner.complete_io_replay(2, old);
         assert!(matches!(
             owner.begin_io_resolution(key.clone(), 0, None).unwrap(),
             RegistryIoResolution::Wait(_)
@@ -5677,13 +6148,13 @@ mod tests {
         let mut current_key = old_key.clone();
         current_key.id.request_item_index += 1;
 
-        owner.io_node_connected(2, 1);
+        owner.node_connected(2, 1);
         owner
             .begin_io_resolution_from_node(old_key.clone(), 0, 2, 1, None)
             .unwrap();
-        let (first_session, superseded) = owner.io_node_connected(2, 2);
+        let (first_session, superseded) = owner.node_connected(2, 2);
         assert!(owner.io_node_disconnected(2, first_session));
-        let (_, superseded_on_reconnect) = owner.io_node_connected(2, 2);
+        let (_, superseded_on_reconnect) = owner.node_connected(2, 2);
         assert_eq!(superseded_on_reconnect, None);
         owner
             .begin_io_resolution_from_node(current_key.clone(), 0, 2, 2, None)

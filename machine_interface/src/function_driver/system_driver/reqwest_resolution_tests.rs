@@ -38,6 +38,13 @@ fn cached_io(original_data: ItemData, result: DandelionResult<Vec<Arc<Context>>>
 async fn resolve(
     inputs: Vec<Option<CompositionSet>>,
 ) -> DandelionResult<Vec<Option<CompositionSet>>> {
+    resolve_pass(inputs).await.map(|resolved| match resolved {
+        ResolvedSets::Ready(sets) => sets,
+        ResolvedSets::Parked(_) => panic!("no input depends on an unavailable node"),
+    })
+}
+
+async fn resolve_pass(inputs: Vec<Option<CompositionSet>>) -> DandelionResult<ResolvedSets> {
     let semaphore = Arc::new(Semaphore::new(16));
     let ticket = semaphore.clone().acquire_owned().await.unwrap();
     let (sender, receiver) = oneshot::channel();
@@ -348,4 +355,94 @@ async fn io_error_is_returned_instead_of_partial_output() {
         result.unwrap_err().error,
         DandelionError::SystemFuncResponseError
     ));
+}
+
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
+#[tokio::test]
+async fn unavailable_items_park_and_resolved_items_stay_local() {
+    let unavailable = dandelion_err!(DandelionError::Multinode(
+        dandelion_commons::MultinodeError::NodeUnavailable("node 2".into())
+    ));
+    let resolved = resolve_pass(vec![CompositionSet::from_item_list(
+        "mixed".into(),
+        vec![
+            item(1, local(1)),
+            item(2, cached_io(local(0), Ok(vec![context(&[2])]))),
+            item(3, cached_io(local(0), Err(unavailable))),
+        ],
+    )])
+    .await
+    .unwrap();
+    let ResolvedSets::Parked(sets) = resolved else {
+        panic!("an item on an unavailable node should park the job")
+    };
+    let set = sets[0].as_ref().unwrap();
+    assert!(!set.is_local());
+    let items = set.into_iter().collect::<Vec<_>>();
+    assert_eq!(
+        items.iter().map(|(item, _)| item.key).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert!(matches!(items[0].1, ItemData::LocalData(_)));
+    assert!(matches!(items[1].1, ItemData::LocalData(_)));
+    assert!(matches!(items[2].1, ItemData::IoData(_)));
+}
+
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
+#[tokio::test]
+async fn parked_composition_outputs_return_through_the_queue_without_a_slot() {
+    use crate::{function_driver::test_queue::TestQueue, promise::PromiseBuffer};
+
+    let parked_sets = || {
+        let unavailable = dandelion_err!(DandelionError::Multinode(
+            dandelion_commons::MultinodeError::NodeUnavailable("node 2".into())
+        ));
+        vec![CompositionSet::from_item_list(
+            "outputs".into(),
+            vec![item(1, cached_io(local(0), Err(unavailable)))],
+        )]
+    };
+    let queue = TestQueue::new();
+    let promises = PromiseBuffer::init(2);
+    let semaphore = Arc::new(Semaphore::new(1));
+
+    let (promise, debt) = promises.get_promise().unwrap();
+    let ticket = semaphore.clone().acquire_owned().await.unwrap();
+    resolve_composition_outputs(
+        HttpClient::new(),
+        queue.clone(),
+        0,
+        parked_sets(),
+        semaphore.clone(),
+        ticket,
+        debt,
+    )
+    .await;
+    let (work, debt, _) =
+        tokio::time::timeout(PARKED_RETRY_INTERVAL * 3, queue.get_io_engine_args())
+            .await
+            .expect("parked outputs should come back through the queue");
+    assert!(matches!(work, WorkToDo::SetsToResolve { .. }));
+    let slot = semaphore.clone().try_acquire_owned().unwrap();
+    assert!(debt.is_alive());
+    drop((slot, debt, promise));
+
+    let (promise, debt) = promises.get_promise().unwrap();
+    let ticket = semaphore.clone().acquire_owned().await.unwrap();
+    resolve_composition_outputs(
+        HttpClient::new(),
+        queue.clone(),
+        0,
+        parked_sets(),
+        semaphore,
+        ticket,
+        debt,
+    )
+    .await;
+    drop(promise);
+    assert!(
+        tokio::time::timeout(PARKED_RETRY_INTERVAL * 2, queue.get_io_engine_args())
+            .await
+            .is_err()
+    );
 }

@@ -51,5 +51,16 @@ impl EngineWorkQueue for TestQueue {
 
     fn abort_engine_args(&self) {}
 
+    fn reenqueue_engine_args(
+        &self,
+        work: WorkToDo,
+        debt: crate::promise::Debt,
+        _composition_id: usize,
+    ) {
+        self.sender
+            .try_send((work, debt))
+            .unwrap_or_else(|_| panic!("test queue is full"));
+    }
+
     fn remove_self_from_queue(&self) {}
 }

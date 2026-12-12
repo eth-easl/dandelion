@@ -302,7 +302,7 @@ async fn remote_queue_server_logic(
     remote_data_deletion_sender: mpsc::UnboundedSender<RemoteData>,
     node_id: u64,
     mut remote_num_cores: u64,
-    #[cfg(feature = "exactly-once")] io_session: u64,
+    #[cfg(feature = "at-least-once")] connection: u64,
 ) {
     let mut waiting_for_work = false;
     let mut debt_map = BTreeMap::new();
@@ -330,7 +330,7 @@ async fn remote_queue_server_logic(
                 match event {
                     #[cfg(feature = "exactly-once")]
                     OwnerIoEvent::ReplayComplete => {
-                        export_registry.complete_io_replay(node_id, io_session);
+                        export_registry.complete_io_replay(node_id, connection);
                     }
                     OwnerIoEvent::Completion(delivery) => {
                         let record = match parse_io_completion_line(&delivery.journal_line) {
@@ -661,7 +661,7 @@ async fn remote_queue_server_logic(
                                 break;
                             }
                         } else {
-                            export_registry.complete_io_replay(node_id, io_session);
+                            export_registry.complete_io_replay(node_id, connection);
                         }
                     }
                     remote_message::RemoteMessage::IoCompletion(delivery) => {
@@ -864,6 +864,8 @@ async fn remote_queue_server_logic(
     // Close the message receiver so all senders will also shut down and no more messages can be enqueued.
     info!("Lost connection to worker node {}", node_id);
     message_receiver.close();
+    #[cfg(feature = "at-least-once")]
+    export_registry.node_lost(node_id, connection);
 
     // Undo the bookkeeping for this node
     let _ = queue.remove_remote_cores(remote_num_cores as usize);
@@ -954,8 +956,9 @@ pub async fn remote_queue_server(
         node_id, num_local_cores, incarnation
     );
 
-    #[cfg(feature = "exactly-once")]
-    let (io_session, previous_incarnation) = export_registry.io_node_connected(node_id, incarnation);
+    #[cfg(feature = "at-least-once")]
+    #[cfg_attr(not(feature = "exactly-once"), allow(unused_variables))]
+    let (connection, previous_incarnation) = export_registry.node_connected(node_id, incarnation);
     #[cfg(feature = "exactly-once")]
     if let (Some(previous_incarnation), Some(timeout)) =
         (previous_incarnation, io_disconnect_timeout)
@@ -1005,14 +1008,14 @@ pub async fn remote_queue_server(
         remote_data_deletion_sender,
         node_id,
         num_local_cores,
-        #[cfg(feature = "exactly-once")]
-        io_session,
+        #[cfg(feature = "at-least-once")]
+        connection,
     )
     .await;
 
     // A restarted worker replays its journal before its old claims are released.
     #[cfg(feature = "exactly-once")]
-    if export_registry.io_node_disconnected(node_id, io_session) {
+    if export_registry.io_node_disconnected(node_id, connection) {
         match io_disconnect_timeout {
             Some(timeout) => {
                 info!(
@@ -1022,7 +1025,7 @@ pub async fn remote_queue_server(
                 let registry = export_registry.clone();
                 spawn(async move {
                     tokio::time::sleep(timeout).await;
-                    registry.expire_io_node(node_id, io_session);
+                    registry.expire_io_node(node_id, connection);
                 });
             }
             None => info!(

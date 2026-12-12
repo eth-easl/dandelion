@@ -83,6 +83,13 @@ pub trait EngineWorkQueue {
     /// Unstable: This is a temproary addition to the interface use with caution
     fn requeu_engine_args(&self, work: WorkToDo, debt: crate::promise::Debt, composition_id: usize);
     fn abort_engine_args(&self);
+    /// For function arguments, call `abort_engine_args` first to release the prefetch slot.
+    fn reenqueue_engine_args(
+        &self,
+        work: WorkToDo,
+        debt: crate::promise::Debt,
+        composition_id: usize,
+    );
     fn remove_self_from_queue(&self);
 }
 

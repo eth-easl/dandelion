@@ -167,7 +167,7 @@ async fn result_journaled_during_replay_is_sent_before_the_marker() {
 #[tokio::test]
 async fn owner_skips_malformed_completion_and_keeps_the_connection() {
     let registry = ExportRegistry::new(1);
-    let (session, _) = registry.io_node_connected(2, 1);
+    let (session, _) = registry.node_connected(2, 1);
     let (to_owner, messages) = mpsc::channel(4);
     let (to_worker, mut replies) = mpsc::channel(4);
     let (deletions, _) = mpsc::unbounded_channel();
@@ -217,8 +217,8 @@ fn test_remote_queue_server() {
         remote_data_deletion_sender,
         0,
         2,
-        #[cfg(feature = "exactly-once")]
-        0,
+        #[cfg(feature = "at-least-once")]
+        1,
     ));
 
     // add functions to the work queue and wait for their resolution

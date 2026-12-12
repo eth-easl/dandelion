@@ -171,6 +171,7 @@ message IoResolveResponse {
         string failed = 5;
         IoResolveRetry retry = 6;
         string input_lost = 8;
+        string unavailable = 9;
     }
     IoClaimId claim_id = 7;
 }

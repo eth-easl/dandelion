@@ -539,6 +539,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "serial_test",
+ "socket2",
  "tokio",
  "uuid",
 ]

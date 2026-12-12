@@ -62,6 +62,7 @@ async fn remote_queue_server(
         if let Ok((socket, _address)) = accept_result {
             socket.set_nodelay(true).unwrap();
             socket.set_quickack(true).unwrap();
+            enable_peer_failure_detection(&socket);
             spawn(multinode::client::remote_queue_server(
                 socket,
                 queue.clone(),
@@ -75,6 +76,26 @@ async fn remote_queue_server(
         };
     }
 }
+
+#[cfg(feature = "at-least-once")]
+fn enable_peer_failure_detection(socket: &tokio::net::TcpStream) {
+    use std::time::Duration;
+    let socket = socket2::SockRef::from(socket);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(5))
+        .with_interval(Duration::from_secs(2))
+        .with_retries(3);
+    if let Err(err) = socket.set_tcp_keepalive(&keepalive) {
+        warn!("Failed to enable keepalive on node connection: {}", err);
+    }
+    // Keepalive only probes idle connections.
+    if let Err(err) = socket.set_tcp_user_timeout(Some(Duration::from_secs(11))) {
+        warn!("Failed to set user timeout on node connection: {}", err);
+    }
+}
+
+#[cfg(not(feature = "at-least-once"))]
+fn enable_peer_failure_detection(_socket: &tokio::net::TcpStream) {}
 
 async fn remote_queue_client(
     remote_url: String,
@@ -116,6 +137,7 @@ async fn remote_queue_client(
                 err
             );
         }
+        enable_peer_failure_detection(&connection);
         info!("Established connection to master node at {}", remote_url);
 
         let graceful_shutdown = multinode::client::remote_queue_client(

@@ -227,15 +227,16 @@ impl Future for IoWaitFuture<'_> {
             )
         });
         if let Some((mut work, debt, composition_id)) = result {
-            let composition_id_option =
-                if let WorkToDo::FunctionArguments { recorder, .. } = &mut work {
+            let composition_id_option = match &mut work {
+                WorkToDo::FunctionArguments { recorder, .. } => {
                     recorder.record(RecordPoint::IOQueueEnd);
                     // If the extracted task is a prefetching task increase the counter accordingly
                     lock_guard.prefetching_in_progress += 1;
                     Some(composition_id)
-                } else {
-                    None
-                };
+                }
+                WorkToDo::SetsToResolve { .. } => Some(composition_id),
+                _ => None,
+            };
             trace!(
                 "Io did find task, {} in queue, idle_compute_cores {}, compute_pending {}, active_fetch_count {}, local_cores {}",
                 lock_guard.io_queue.len(),
@@ -863,6 +864,10 @@ impl EngineWorkQueue for EngineQueue {
         if let Some(waker) = queue_guard.io_waker_list.pop_front() {
             waker.wake();
         }
+    }
+
+    fn reenqueue_engine_args(&self, work: WorkToDo, debt: Debt, composition_id: usize) {
+        self.work_queue.reenqueue(work, debt, composition_id);
     }
 
     fn remove_self_from_queue(&self) {

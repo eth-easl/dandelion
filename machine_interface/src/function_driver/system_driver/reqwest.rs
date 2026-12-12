@@ -695,12 +695,21 @@ async fn resolve_io_item_exactly_once(
     let (input_position, input_context) = match input_result {
         Ok(input) => input,
         Err(error) => {
+            // A claim release can retry indefinitely while the owner is down.
             if let (Some(remote_client), Some(owner_node_id), Some(claim_id)) =
-                (&remote_client, coordination_owner, claim_id)
+                (remote_client, coordination_owner, claim_id)
             {
-                remote_client
-                    .release_io_claim(owner_node_id, coordination_key, claim_id)
-                    .await?;
+                spawn(async move {
+                    if let Err(release_error) = remote_client
+                        .release_io_claim(owner_node_id, coordination_key, claim_id)
+                        .await
+                    {
+                        warn!(
+                            "Could not release I/O claim after its input failed: {}",
+                            release_error
+                        );
+                    }
+                });
             }
             return Err(error);
         }
@@ -823,12 +832,36 @@ mod resolution_order {
     }
 }
 
+enum ResolvedSets {
+    Ready(Vec<Option<CompositionSet>>),
+    Parked(Vec<Option<CompositionSet>>),
+}
+
+const PARKED_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(any(feature = "checkpointed-at-least-once", feature = "exactly-once"))]
+fn parkable_copy<T>(copy: impl FnOnce() -> T) -> Option<T> {
+    Some(copy())
+}
+
+#[cfg(not(any(feature = "checkpointed-at-least-once", feature = "exactly-once")))]
+fn parkable_copy<T>(_copy: impl FnOnce() -> T) -> Option<T> {
+    None
+}
+
+fn is_node_unavailable(error: &dandelion_commons::DError) -> bool {
+    matches!(
+        error.error,
+        DandelionError::Multinode(dandelion_commons::MultinodeError::NodeUnavailable(_))
+    )
+}
+
 async fn resolve_all_sets(
     client: HttpClient,
     input_sets: Vec<Option<CompositionSet>>,
     semaphore: Arc<Semaphore>,
     ticket: OwnedSemaphorePermit,
-    result_sender: impl FnOnce(DandelionResult<Vec<Option<CompositionSet>>>) + 'static + Send,
+    result_sender: impl FnOnce(DandelionResult<ResolvedSets>) + 'static + Send,
 ) {
     // drop ticket so at least one will be available for the new tasks we spawn
     drop(ticket);
@@ -865,9 +898,20 @@ async fn resolve_all_sets(
                     ItemData::IoData(io_data) => {
                         let permit = semaphore.clone().acquire_owned().await.unwrap();
                         let client_clone = client.clone();
+                        let unresolved = parkable_copy(|| ItemData::IoData(io_data.clone()));
                         io_futures.push(spawn(async move {
                             let (position, context) =
-                                resolve_io_item(io_data, client_clone).await?;
+                                match resolve_io_item(io_data, client_clone).await {
+                                    Ok(resolved) => resolved,
+                                    Err(error) => {
+                                        return match unresolved {
+                                            Some(unresolved) if is_node_unavailable(&error) => {
+                                                Ok((set_index, item_index, item, unresolved))
+                                            }
+                                            _ => Err(error),
+                                        }
+                                    }
+                                };
                             item.data = position;
                             drop(permit);
                             Ok((set_index, item_index, item, ItemData::LocalData(context)))
@@ -877,9 +921,16 @@ async fn resolve_all_sets(
                     ItemData::CoordinatedIoData(io_data) => {
                         let permit = semaphore.clone().acquire_owned().await.unwrap();
                         let client_clone = client.clone();
+                        let unresolved = ItemData::CoordinatedIoData(io_data.clone());
                         io_futures.push(spawn(async move {
                             let (position, context) =
-                                resolve_checkpointed_io_item(io_data, client_clone).await?;
+                                match resolve_checkpointed_io_item(io_data, client_clone).await {
+                                    Ok(resolved) => resolved,
+                                    Err(error) if is_node_unavailable(&error) => {
+                                        return Ok((set_index, item_index, item, unresolved));
+                                    }
+                                    Err(error) => return Err(error),
+                                };
                             item.data = position;
                             drop(permit);
                             Ok((set_index, item_index, item, ItemData::LocalData(context)))
@@ -910,11 +961,28 @@ async fn resolve_all_sets(
     // perform grouped fetching for all data from each node
     for (mut item_metadata, remote_items, item_indices) in fetching_nodes.into_values() {
         let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let unresolved = parkable_copy(|| remote_items.clone());
         remote_futures.push(spawn(async move {
             let client = crate::composition::get_remote_data_client()?;
-            let new_context = client
+            let new_context = match client
                 .resolve_multiple_data(&mut item_metadata, remote_items)
-                .await?;
+                .await
+            {
+                Ok(context) => context,
+                Err(error) => {
+                    return match unresolved {
+                        Some(unresolved) if is_node_unavailable(&error) => Ok(item_metadata
+                            .into_iter()
+                            .zip(item_indices)
+                            .zip(unresolved)
+                            .map(|(((set_index, item), item_index), remote)| {
+                                (set_index, item_index, item, ItemData::RemoteData(remote))
+                            })
+                            .collect::<Vec<_>>()),
+                        _ => Err(error),
+                    };
+                }
+            };
             let items = item_metadata
                 .into_iter()
                 .zip(item_indices)
@@ -936,10 +1004,12 @@ async fn resolve_all_sets(
     let ticket = semaphore.acquire_owned().await.unwrap();
 
     spawn(async move {
+        let mut parked = false;
         while let Some(item_result) = io_futures.next().await {
             let item_tuple = item_result.unwrap();
             match item_tuple {
                 Ok((set_index, item_index, item, data)) => {
+                    parked |= !matches!(data, ItemData::LocalData(_));
                     sets_vec[set_index].insert(item_index, (item, data));
                 }
                 Err(err) => {
@@ -958,6 +1028,7 @@ async fn resolve_all_sets(
                 }
                 Ok(items) => {
                     for (set_index, item_index, item, data) in items {
+                        parked |= !matches!(data, ItemData::LocalData(_));
                         sets_vec[set_index].insert(item_index, (item, data));
                     }
                 }
@@ -979,9 +1050,49 @@ async fn resolve_all_sets(
                 }
             }
         }
-        result_sender(Ok(output_sets));
+        result_sender(Ok(if parked {
+            ResolvedSets::Parked(output_sets)
+        } else {
+            ResolvedSets::Ready(output_sets)
+        }));
         drop(ticket);
     });
+}
+
+// Requeue retries because an idle engine can hold the only I/O permit.
+async fn resolve_composition_outputs(
+    client: HttpClient,
+    queue: impl EngineWorkQueue + Clone + Send + 'static,
+    composition_id: usize,
+    input_sets: Vec<Option<CompositionSet>>,
+    semaphore: Arc<Semaphore>,
+    ticket: OwnedSemaphorePermit,
+    debt: Debt,
+) {
+    resolve_all_sets(
+        client,
+        input_sets,
+        semaphore,
+        ticket,
+        move |sets_result| match sets_result {
+            Ok(ResolvedSets::Ready(sets)) => debt.fulfill(Ok(WorkDone::CompositionSet(sets))),
+            Ok(ResolvedSets::Parked(sets)) => {
+                debug!("Parking composition outputs until their nodes are available");
+                spawn(async move {
+                    tokio::time::sleep(PARKED_RETRY_INTERVAL).await;
+                    if debt.is_alive() {
+                        queue.reenqueue_engine_args(
+                            WorkToDo::SetsToResolve { input_sets: sets },
+                            debt,
+                            composition_id,
+                        );
+                    }
+                });
+            }
+            Err(err) => debt.fulfill(Err(err)),
+        },
+    )
+    .await
 }
 
 /// Number of concurrent requests a single IO core should be handling
@@ -1003,6 +1114,9 @@ async fn engine_loop(queue: impl EngineWorkQueue + Clone + Send + 'static) -> De
         debug!("IO engine loop has work");
 
         if !debt.is_alive() {
+            if matches!(args, WorkToDo::FunctionArguments { .. }) {
+                queue.abort_engine_args();
+            }
             drop(ticket);
             continue;
         }
@@ -1034,7 +1148,32 @@ async fn engine_loop(queue: impl EngineWorkQueue + Clone + Send + 'static) -> De
                                 queue_clone.abort_engine_args();
                                 debt.fulfill(Err(err))
                             }
-                            Ok(sets) => queue_clone.requeu_engine_args(
+                            Ok(ResolvedSets::Parked(sets)) => {
+                                debug!(
+                                    "Parking call to {} until its inputs are available",
+                                    function_id
+                                );
+                                queue_clone.abort_engine_args();
+                                let work = WorkToDo::FunctionArguments {
+                                    function_id,
+                                    function_alternatives,
+                                    input_sets: sets,
+                                    metadata,
+                                    caching,
+                                    recorder,
+                                };
+                                spawn(async move {
+                                    tokio::time::sleep(PARKED_RETRY_INTERVAL).await;
+                                    if debt.is_alive() {
+                                        queue_clone.reenqueue_engine_args(
+                                            work,
+                                            debt,
+                                            composition_id,
+                                        );
+                                    }
+                                });
+                            }
+                            Ok(ResolvedSets::Ready(sets)) => queue_clone.requeu_engine_args(
                                 WorkToDo::FunctionArguments {
                                     function_id,
                                     function_alternatives,
@@ -1052,22 +1191,20 @@ async fn engine_loop(queue: impl EngineWorkQueue + Clone + Send + 'static) -> De
                 .await;
             }
             WorkToDo::SetsToResolve { input_sets } => {
-                let client_clone = http_client.clone();
-                resolve_all_sets(
-                    client_clone,
+                resolve_composition_outputs(
+                    http_client.clone(),
+                    queue.clone(),
+                    id_option.unwrap_or(0),
                     input_sets,
                     semaphore.clone(),
                     ticket,
-                    |sets_result| {
-                        match sets_result {
-                            Ok(sets) => debt.fulfill(Ok(WorkDone::CompositionSet(sets))),
-                            Err(err) => debt.fulfill(Err(err)),
-                        };
-                    },
+                    debt,
                 )
                 .await;
             }
             WorkToDo::RemoteToDelete { remote_data } => {
+                #[cfg(feature = "at-least-once")]
+                drop(ticket);
                 tokio::spawn(async move {
                     match crate::composition::get_remote_data_client() {
                         Ok(client) => {
@@ -1081,6 +1218,7 @@ async fn engine_loop(queue: impl EngineWorkQueue + Clone + Send + 'static) -> De
                             debt.fulfill(Err(err));
                         }
                     };
+                    #[cfg(not(feature = "at-least-once"))]
                     drop(ticket);
                 });
             }

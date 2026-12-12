@@ -132,7 +132,9 @@ pub fn is_system_error(error: &DandelionError) -> bool {
     match error {
         DandelionError::Multinode(error) => match error {
             // A connection between nodes can come back, so a later attempt may succeed.
-            MultinodeError::DataLost(_) | MultinodeError::ConnectionFailed(_) => true,
+            MultinodeError::DataLost(_)
+            | MultinodeError::ConnectionFailed(_)
+            | MultinodeError::NodeUnavailable(_) => true,
             MultinodeError::DeserializationError(_)
             | MultinodeError::RequestFailed(_)
             | MultinodeError::ConfigError(_)
@@ -400,6 +402,7 @@ pub enum MultinodeError {
     /// ???
     BufferGone,
     DataLost(String),
+    NodeUnavailable(String),
 }
 
 #[cfg(test)]
