@@ -479,7 +479,11 @@ impl Function {
                 if let Some(input) = inner.inputs[reduction_set.input_idx].as_mut() {
                     let collected =
                         mem::replace(&mut reduction_set.partial_set, DataSetAccumulator::new());
-                    input.set = InputSet::Complete(collected.collect_unsorted());
+                    input.set = InputSet::Complete(if input.sharding.requires_sorting() {
+                        collected.collect()
+                    } else {
+                        collected.collect_unsorted()
+                    });
                     inner.incomplete_blocking -= 1;
                     inner.incomplete_total -= 1;
                 }

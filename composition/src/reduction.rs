@@ -6,7 +6,7 @@ use memory::data::{DataItem, DataSet, DataSetAccumulator, ItemData};
 use crate::sharding::Sharding;
 
 /// Minimum number of bytes on a node for which it is worth to reduce them there first.
-const MIN_LOCAL_REDUCE_BYTES: usize = 16 * 1024 * 1024;
+const MIN_LOCAL_REDUCE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum number of partial rounds before everything that is left is reduced at once.
 const MAX_PARTIAL_ROUNDS: usize = 1;
@@ -79,21 +79,23 @@ impl Reduction {
         }
         self.remaining_partial_rounds -= 1;
 
-        // sort by item location
+        // sort by key (if keyed) and item location, so every group is a single range in each set
         let mut sorted_sets = Vec::with_capacity(self.reduction_sets.len());
-        let mut location_ranges = BTreeMap::new();
+        let mut group_ranges = BTreeMap::new();
         for (i, reduction_set) in self.reduction_sets.iter().enumerate() {
-            let Some((set, _)) = &inputs[reduction_set.input_idx] else {
+            let Some((set, sharding)) = &inputs[reduction_set.input_idx] else {
                 sorted_sets.push(DataSet::default());
                 continue;
             };
+            let is_keyed = *sharding == Sharding::ReduceKeyed;
+            let group_of = |item: &DataItem| (is_keyed.then_some(item.key), Location::of(item));
             let mut items = set.items.to_vec();
-            items.sort_by_key(Location::of);
+            items.sort_by_key(group_of);
             let mut start = 0;
-            for chunk in items.chunk_by(|a, b| Location::of(a) == Location::of(b)) {
+            for chunk in items.chunk_by(|a, b| group_of(a) == group_of(b)) {
                 let end = start + chunk.len();
-                location_ranges
-                    .entry(Location::of(&chunk[0]))
+                group_ranges
+                    .entry(group_of(&chunk[0]))
                     .or_insert_with(|| vec![0..0; self.reduction_sets.len()])[i] = start..end;
                 start = end;
             }
@@ -103,11 +105,11 @@ impl Reduction {
                 total_size: set.total_size,
             });
         }
-        // reducing everything at once can directly run where all the data is
-        if location_ranges.len() <= 1 {
-            return None;
-        }
 
+        let mut num_locations = BTreeMap::new();
+        for (key, _) in group_ranges.keys() {
+            *num_locations.entry(*key).or_insert(0) += 1;
+        }
         let min_bytes = self
             .reduction_sets
             .iter()
@@ -115,14 +117,21 @@ impl Reduction {
             .sum::<usize>()
             .max(MIN_LOCAL_REDUCE_BYTES);
         let (local_ranges, remaining): (Vec<_>, Vec<_>) =
-            location_ranges.into_iter().partition(|(location, ranges)| {
-                *location != Location::Unknown
-                    && self.is_worth_reducing(&sorted_sets, ranges, min_bytes)
-            });
+            group_ranges
+                .into_iter()
+                .partition(|((key, location), ranges)| {
+                    // the final reduction can directly run where all the data is
+                    num_locations[key] > 1
+                        && *location != Location::Unknown
+                        && self.is_worth_reducing(&sorted_sets, ranges, min_bytes)
+                });
         if local_ranges.is_empty() {
             return None;
         }
-        debug!("Reducing locally on {} node(s)", local_ranges.len());
+        debug!(
+            "Reducing locally with {} partial invocation(s)",
+            local_ranges.len()
+        );
 
         let mut write_idcs = Vec::with_capacity(self.reduction_sets.len());
         for (i, reduction_set) in self.reduction_sets.iter_mut().enumerate() {
@@ -198,14 +207,18 @@ mod tests {
 
     type Plan = (Vec<Vec<Vec<u32>>>, Vec<Vec<u32>>);
 
-    fn plan(inputs: Vec<(Vec<DataItem>, bool)>, min_set_bytes: usize) -> Option<Plan> {
+    fn plan(
+        sharding: Sharding,
+        inputs: Vec<(Vec<DataItem>, bool)>,
+        min_set_bytes: usize,
+    ) -> Option<Plan> {
         let num_inputs = inputs.len();
         let mut reduction_sets = Vec::new();
         let mut sets = Vec::new();
         for (i, (items, optional)) in inputs.into_iter().enumerate() {
             reduction_sets.push(ReductionSet::new(i, i, optional));
             let set = DataSet::from_items(Arc::new(items));
-            sets.push((!set.is_empty()).then_some((set, Sharding::ReduceAll)));
+            sets.push((!set.is_empty()).then_some((set, sharding)));
         }
         let mut reduction = Reduction::new(reduction_sets);
         let (sorted_sets, partitions, write_idcs) =
@@ -240,7 +253,7 @@ mod tests {
             remote_item(3, 1, MIN),
         ];
         assert_eq!(
-            plan(vec![(items, false)], 0),
+            plan(Sharding::ReduceAll, vec![(items, false)], 0),
             Some((vec![vec![vec![1, 3]], vec![vec![0, 2]]], vec![vec![]]))
         );
     }
@@ -255,7 +268,7 @@ mod tests {
             remote_item(4, 3, 2 * MIN),
         ];
         assert_eq!(
-            plan(vec![(items, false)], 0),
+            plan(Sharding::ReduceAll, vec![(items, false)], 0),
             Some((vec![vec![vec![0, 1]]], vec![vec![2, 3, 4]]))
         );
     }
@@ -269,7 +282,7 @@ mod tests {
             remote_item(3, 1, MIN),
         ];
         assert_eq!(
-            plan(vec![(items, false)], 0),
+            plan(Sharding::ReduceAll, vec![(items, false)], 0),
             Some((vec![vec![vec![1, 3]]], vec![vec![0, 2]]))
         );
     }
@@ -277,16 +290,35 @@ mod tests {
     #[test]
     fn there_is_no_partial_round_if_it_is_not_worth_it() {
         let same_node = (0..4).map(|key| remote_item(key, 1, MIN)).collect();
-        assert_eq!(plan(vec![(same_node, false)], 0), None);
+        assert_eq!(plan(Sharding::ReduceAll, vec![(same_node, false)], 0), None);
 
         let one_per_node = (0..4).map(|key| remote_item(key, key as u64, MIN));
-        assert_eq!(plan(vec![(one_per_node.collect(), false)], 0), None);
+        assert_eq!(
+            plan(
+                Sharding::ReduceAll,
+                vec![(one_per_node.collect(), false)],
+                0
+            ),
+            None
+        );
 
         let two_per_node: Vec<_> = (0..4)
             .map(|key| remote_item(key, key as u64 % 2, MIN))
             .collect();
-        assert!(plan(vec![(two_per_node.clone(), false)], 2 * MIN).is_some());
-        assert_eq!(plan(vec![(two_per_node, false)], 2 * MIN + 1), None);
+        assert!(plan(
+            Sharding::ReduceAll,
+            vec![(two_per_node.clone(), false)],
+            2 * MIN
+        )
+        .is_some());
+        assert_eq!(
+            plan(
+                Sharding::ReduceAll,
+                vec![(two_per_node, false)],
+                2 * MIN + 1
+            ),
+            None
+        );
     }
 
     #[test]
@@ -299,15 +331,65 @@ mod tests {
         ];
         let b = vec![remote_item(10, 1, 1)];
         assert_eq!(
-            plan(vec![(a.clone(), false), (b.clone(), false)], 0),
+            plan(
+                Sharding::ReduceAll,
+                vec![(a.clone(), false), (b.clone(), false)],
+                0
+            ),
             Some((vec![vec![vec![0, 2], vec![10]]], vec![vec![1, 3], vec![]]))
         );
         assert_eq!(
-            plan(vec![(a, false), (b, true)], 0),
+            plan(Sharding::ReduceAll, vec![(a, false), (b, true)], 0),
             Some((
                 vec![vec![vec![0, 2], vec![10]], vec![vec![1, 3], vec![]]],
                 vec![vec![], vec![]]
             ))
+        );
+    }
+
+    #[test]
+    fn keyed_items_are_reduced_per_key_and_node() {
+        let items = vec![
+            remote_item(2, 1, MIN),
+            remote_item(1, 2, MIN),
+            remote_item(1, 1, MIN),
+            remote_item(2, 2, MIN),
+            remote_item(1, 2, MIN),
+            remote_item(2, 1, MIN),
+            remote_item(1, 1, MIN),
+        ];
+        assert_eq!(
+            plan(Sharding::ReduceKeyed, vec![(items, false)], 0),
+            Some((
+                vec![vec![vec![1, 1]], vec![vec![1, 1]], vec![vec![2, 2]]],
+                vec![vec![2]]
+            ))
+        );
+    }
+
+    #[test]
+    fn keys_on_a_single_node_or_with_little_data_are_left_for_the_next_round() {
+        let single_node = [remote_item(1, 1, MIN), remote_item(1, 1, MIN)];
+        let little_data = [
+            remote_item(2, 1, MIN / 4),
+            remote_item(2, 1, MIN / 4),
+            remote_item(2, 2, MIN / 4),
+        ];
+        let mut items = [&single_node[..], &little_data[..]].concat();
+        assert_eq!(
+            plan(Sharding::ReduceKeyed, vec![(items.clone(), false)], 0),
+            None,
+            "the data of different keys on a node does not add up"
+        );
+
+        items.extend([
+            remote_item(3, 1, MIN),
+            remote_item(3, 2, MIN),
+            remote_item(3, 2, MIN),
+        ]);
+        assert_eq!(
+            plan(Sharding::ReduceKeyed, vec![(items, false)], 0),
+            Some((vec![vec![vec![3, 3]]], vec![vec![1, 1, 2, 2, 2, 3]]))
         );
     }
 }

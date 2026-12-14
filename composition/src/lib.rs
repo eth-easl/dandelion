@@ -155,9 +155,6 @@ impl Composition {
                 .enumerate()
                 .filter_map(|(in_idx, in_opt)| {
                     let in_templ = in_opt.as_ref()?;
-                    if in_templ.sharding != Sharding::ReduceAll {
-                        return None;
-                    }
                     in_templ
                         .feedback
                         .map(|out_idx| ReductionSet::new(in_idx, out_idx, in_templ.optional))

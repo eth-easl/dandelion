@@ -91,20 +91,39 @@ fn reduce_all_gives_the_same_result_as_all() {
 
 #[test]
 fn reduce_keyed_gives_the_same_result_as_keyed() {
-    let numbers = number_items(
-        &[(2, 1, 1), (1, 2, 1), (2, 3, 2), (3, 4, 1), (1, 5, 1)],
-        LARGE,
-    );
-    let (reduced, _) = run_sum(
-        "reduce Sum(Cfg = all Config, In = reduceKeyed Numbers<Out) => (Result = Out);",
-        numbers.clone(),
-    );
-    assert_eq!(reduced, vec![(1, 7), (2, 4), (3, 4)]);
+    // key 1 has 2 items on nodes 1 and 2 each and one on node 3, key 2 is only on node 1, and key 3
+    // has a single item per node
+    let numbers = [
+        (3, 1, 1),
+        (1, 2, 1),
+        (2, 3, 1),
+        (1, 4, 2),
+        (1, 5, 3),
+        (2, 6, 1),
+        (1, 7, 1),
+        (3, 8, 2),
+        (1, 9, 2),
+    ];
+
     let (expected, _) = run_sum(
         "Sum(Cfg = all Config, In = keyed Numbers) => (Result = Out);",
-        numbers,
+        number_items(&numbers, LARGE),
     );
-    assert_eq!(reduced, expected);
+    assert_eq!(expected, vec![(1, 27), (2, 9), (3, 9)]);
+
+    let reduce_keyed =
+        "reduce Sum(Cfg = all Config, In = reduceKeyed Numbers<Out) => (Result = Out);";
+    let (little_data, mut num_reduced) = run_sum(reduce_keyed, number_items(&numbers, 1));
+    assert_eq!(little_data, expected);
+    num_reduced.sort();
+    assert_eq!(num_reduced, vec![2, 2, 5], "only one invocation per key");
+
+    let (large_data, mut num_reduced) = run_sum(reduce_keyed, number_items(&numbers, LARGE));
+    assert_eq!(large_data, expected);
+    let mut num_reduced_final = num_reduced.split_off(2);
+    assert_eq!(num_reduced, vec![2, 2], "only key 1 is reduced per node");
+    num_reduced_final.sort();
+    assert_eq!(num_reduced_final, vec![2, 2, 3], "one invocation per key");
 }
 
 #[test]

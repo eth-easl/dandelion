@@ -1,15 +1,28 @@
 use super::{check_matrix, run_composition, setup_dispatcher, zero_id};
-use dandelion_commons::trace::Recorder;
+use dandelion_commons::{trace::Recorder, DandelionResult};
 use log::debug;
 use machine_interface::{
-    function_driver::ComputeResource,
+    function_driver::{
+        system_driver::{set_remote_data_client, RemoteDataClient},
+        ComputeResource,
+    },
     machine_config::{DomainType, EngineType},
 };
 use memory::{
     context::{read_only::ReadOnlyContext, ContextDataItem, ContextDataSet, MemoryResource},
-    DataSet, Position,
+    data::{ItemData, LocalData, RemoteData},
+    Context, DataItem, DataSet, Position,
 };
-use std::{iter, time::Instant};
+use std::{
+    future::Future,
+    iter,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 /// Function declaration matching the single input/output test function registration.
 const DECL_1_TO_1: &str = "function test_function(A) => (Out);";
@@ -544,4 +557,125 @@ pub fn composition_chain_large_matmac(
         (1 + 2 * chain_length as u64..matrix_size + 1 + 2 * chain_length as u64).collect();
     assert_eq!(0, out_item.key);
     check_matrix(out_item, matrix_width, expected);
+}
+
+/// Creates a 1x1 matrix.
+fn scalar_matrix(value: u64) -> LocalData {
+    let data = vec![1u64, value];
+    let size = core::mem::size_of_val(data.as_slice());
+    let context = ReadOnlyContext::from_boxed(data.into_boxed_slice())
+        .expect("Should be able to create read only context");
+    LocalData {
+        ctx: Arc::new(context),
+        pos: Position { offset: 0, size },
+    }
+}
+
+/// Node only holding the data for the `all` inputs of the reduction.
+const ALL_INPUT_NODE: u64 = 0;
+/// Number of fetches from `ALL_INPUT_NODE`, there is one per invocation.
+static NUM_ALL_INPUT_FETCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Resolves remote data to a 1x1 matrix containing the data id.
+struct ScalarMatrixClient;
+
+impl RemoteDataClient for ScalarMatrixClient {
+    fn resolve_remote_data(
+        &self,
+        data: RemoteData,
+    ) -> Pin<Box<dyn Future<Output = DandelionResult<(Arc<Context>, Position)>> + Send + '_>> {
+        let local = scalar_matrix(data.data_id);
+        Box::pin(async move { Ok((local.ctx, local.pos)) })
+    }
+
+    fn resolve_multiple_data<'meta>(
+        &'meta self,
+        metadata: &'meta [(usize, DataItem)],
+    ) -> Pin<Box<dyn Future<Output = DandelionResult<Vec<(usize, DataItem)>>> + Send + 'meta>> {
+        Box::pin(async move {
+            let mut resolved = Vec::with_capacity(metadata.len());
+            for (i, (set_idx, item)) in metadata.iter().enumerate() {
+                let ItemData::Remote(remote) = &item.data else {
+                    panic!("Can only resolve remote data items");
+                };
+                // all items of a call are on the same node
+                if i == 0 && remote.node_id == ALL_INPUT_NODE {
+                    NUM_ALL_INPUT_FETCHES.fetch_add(1, Ordering::Relaxed);
+                }
+                let local = scalar_matrix(remote.data_id);
+                let new_item = DataItem::new_local(item.ident.clone(), item.key, local);
+                resolved.push((*set_idx, new_item));
+            }
+            Ok(resolved)
+        })
+    }
+
+    fn delete_remote_data(
+        &self,
+        _node_id: u64,
+        _data_ids: Vec<u64>,
+    ) -> Pin<Box<dyn Future<Output = DandelionResult<()>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+pub fn composition_reduction_matmac(
+    memory_resource: (DomainType, MemoryResource),
+    relative_path: &str,
+    engine_type: EngineType,
+    engine_resource: Vec<ComputeResource>,
+) {
+    let (dispatcher, _) = setup_dispatcher(
+        relative_path,
+        vec![
+            (String::from("A"), None),
+            (String::from("B"), None),
+            (String::from("C"), None),
+        ],
+        vec![String::from("Out")],
+        engine_type,
+        engine_resource,
+        memory_resource,
+    );
+    set_remote_data_client(Arc::new(ScalarMatrixClient));
+
+    // the function computes A * B and ignores C if it has more than one item
+    let composition = format!(
+        r#"
+        {DECL_3_TO_1}
+        composition ReduceMatmac(Factor, Values) => (Result) {{
+            reduce test_function(A = all Factor, B = all Factor, C = reduceAll Values<Out)
+                => (Result = Out);
+        }}
+    "#
+    );
+    let remote_item = |key: u32, node_id: u64, value: u64, size: usize| {
+        let data = ItemData::Remote(RemoteData::new(node_id, value, size));
+        DataItem::new(format!("item {key}"), key, data)
+    };
+    let check_reduction = |values: Vec<DataItem>, expected_invocations: usize| {
+        let factor = remote_item(0, ALL_INPUT_NODE, 3, 16);
+        let inputs = vec![
+            DataSet::from_items(Arc::new(vec![factor])),
+            DataSet::from_items(Arc::new(values)),
+        ];
+        NUM_ALL_INPUT_FETCHES.store(0, Ordering::Relaxed);
+        let out_sets = run_composition(&dispatcher, &composition, inputs);
+        assert_eq!(1, out_sets.len());
+        assert_eq!(1, out_sets[0].len());
+        check_matrix(&out_sets[0][0], 1, vec![9]);
+        assert_eq!(
+            expected_invocations,
+            NUM_ALL_INPUT_FETCHES.load(Ordering::Relaxed)
+        );
+    };
+
+    // too little data to reduce it on the nodes first
+    let small = (0..4).map(|key| remote_item(key, 1 + key as u64 % 2, 5, 16));
+    check_reduction(small.collect(), 1);
+
+    // one partial invocation for each of the two nodes and the final one
+    let large_size = 16 * 1024 * 1024;
+    let large = (0..4).map(|key| remote_item(key, 1 + key as u64 % 2, 5, large_size));
+    check_reduction(large.collect(), 3);
 }

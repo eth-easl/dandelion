@@ -81,6 +81,9 @@ compress (pics = keyed classified, archives = keyed fetched_archives) =>
         (store_requests = put_requests) by pics left archives;
 ```
 
+> NOTE:
+> A function that is a **reduction** can be denoted as such using the `reduce` keyword. Check the [reduction](#reductions) subsection for more details.
+
 ## Composition declarations
 Compositions have the same signature as a function allowing other compositions to use them as 
 if they were user defined compute functions. As for function declarations, a composition to be used 
@@ -125,6 +128,51 @@ Join strategies may only be applied to `keyed` and `anyKeyed` sets, and a single
 | `cross` | create a function invocation for each combination of one key from left set with one key from right set |
 
 *Where `cross` describes the default behaviour*
+
+### Reductions
+
+A reduction combines many items into few ones. A user can mark a reduction to Dandelion which allows the runtime to perform the reduction in one or many partial reduction steps based on runtime information such as the size and locality of the data items to be reduced.
+
+A reduction function application starts with the `reduce` keyword and has at least one input set with a reduce sharding. After the composition set name, these input sets specify with a `<` which function output set is fed back into them:
+```
+reduce <function-name> (<input-set-application>, ...) => (<output-set-application>, ...);
+
+where:
+<function-input-set-name> = [optional] <reduceAll/reduceKeyed> <composition-set-name> < <function-output-set-name>
+```
+
+| Keyword | Description |
+|-|-|
+| `reduceAll` | all items are reduced together, the last invocation gets everything that is left |
+| `reduceKeyed` | items are grouped based on their key, each group is reduced separately |
+
+For example, the following sums up all numbers. Every invocation gets all items of `config`, and the 
+partial sums are fed back into `numbers`:
+```
+function sum (cfg, numbers) => (sums);
+
+composition total (config, values) => (result) {
+    reduce sum (cfg = all config, numbers = reduceAll values<sums) => (result = sums);
+}
+```
+With `reduceKeyed` instead of `reduceAll` the composition returns one sum per key.
+
+As the number of rounds and the items of each invocation are not known in advance, the function must 
+- give the same result independent of how the items are grouped and ordered,
+- accept its own output as input,
+- for `reduceKeyed`, give the items it feeds back the same key as the items it received.
+
+Dandelion does not check these requirements. Only the outputs of the last round are written to the 
+composition sets.
+
+The following restrictions apply:
+- All other input sets must use the `all` sharding.
+- `reduceAll` and `reduceKeyed` cannot be mixed. There can be multiple `reduceAll` input sets but only 
+  one `reduceKeyed` input set.
+- Each output set can be fed back into only one input set.
+- Only output sets that are fed back can be assigned to a composition set.
+- A join strategy cannot be specified.
+`reduce`.
 
 # Example
 The following example composition uses the `HTTP` system function and two user defined functions. 

@@ -137,8 +137,8 @@ mod dispatcher_tests {
                 function_tests::{
                     composition_chain_large_matmac, composition_chain_matmul,
                     composition_diamond_matmac, composition_optional, composition_parallel_matmul,
-                    composition_single_matmul, single_domain_and_engine_basic,
-                    single_domain_and_engine_matmul,
+                    composition_reduction_matmac, composition_single_matmul,
+                    single_domain_and_engine_basic, single_domain_and_engine_matmul,
                 },
                 registry_tests::{multiple_input_fixed, single_input_fixed},
             };
@@ -189,6 +189,12 @@ mod dispatcher_tests {
             fn test_composition_chain_large_matmac() {
                 let name = format!("test_{}_matmac", stringify!($name));
                 composition_chain_large_matmac($init, &name, $engine_type, $engine_resource)
+            }
+
+            #[test_log::test]
+            fn test_composition_reduction() {
+                let name = format!("test_{}_matmac", stringify!($name));
+                composition_reduction_matmac($init, &name, $engine_type, $engine_resource)
             }
 
             #[test_log::test]
