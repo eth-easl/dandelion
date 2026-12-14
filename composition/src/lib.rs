@@ -1,6 +1,7 @@
 mod function;
 mod join_iterator;
 mod parser;
+mod reduction;
 mod set;
 mod sharding;
 
@@ -10,6 +11,7 @@ pub use crate::sharding::{AnyShardingMode, AnyShardingParams, DEFAULT_AUTOSHARDI
 use crate::{
     function::Function,
     parser::{ErrorDiagnostic, Parser},
+    reduction::{Reduction, ReductionSet},
     set::CompositionSet,
     sharding::Sharding,
 };
@@ -46,6 +48,7 @@ pub(crate) struct InputSetTemplate {
     set_idcs: Vec<usize>,
     sharding: Sharding,
     optional: bool,
+    feedback: Option<usize>, // for reductions index of the output that is fed back
 }
 
 #[derive(Debug)]
@@ -55,7 +58,6 @@ pub(crate) struct FunctionTemplate {
     join_order: Arc<Vec<usize>>,
     returns: Vec<Option<usize>>,
 }
-
 #[derive(Debug)]
 pub struct CompositionTemplate {
     functions: Vec<FunctionTemplate>,
@@ -147,6 +149,22 @@ impl Composition {
                 .collect();
             let min_set_bytes = registry.get_min_set_bytes(&f.id).unwrap();
 
+            let reduction_sets: Vec<_> = f
+                .params
+                .iter()
+                .enumerate()
+                .filter_map(|(in_idx, in_opt)| {
+                    let in_templ = in_opt.as_ref()?;
+                    if in_templ.sharding != Sharding::ReduceAll {
+                        return None;
+                    }
+                    in_templ
+                        .feedback
+                        .map(|out_idx| ReductionSet::new(in_idx, out_idx, in_templ.optional))
+                })
+                .collect();
+            let reduction = (!reduction_sets.is_empty()).then(|| Reduction::new(reduction_sets));
+
             let function_arc = Arc::new(Function::new(
                 i,
                 f.id.clone(),
@@ -154,6 +172,7 @@ impl Composition {
                 f.join_order.clone(),
                 outputs,
                 min_set_bytes,
+                reduction,
             ));
 
             for (in_idx, in_opt) in f.params.iter().enumerate() {

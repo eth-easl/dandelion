@@ -15,6 +15,23 @@ use crate::{
     CompositionTemplate, FunctionTemplate, InputSetTemplate,
 };
 
+macro_rules! composition_err {
+    ($span:expr, $variant:ident, $($arg:tt)*) => {
+        ErrorDiagnostic::new(
+            $span.clone(),
+            dandelion_err!(DandelionError::Composition(
+                CompositionError::$variant(format!($($arg)*))
+            )),
+        )
+    };
+}
+
+macro_rules! ret_composition_err {
+    ($($arg:tt)*) => {
+        return Err(composition_err!($($arg)*))
+    };
+}
+
 /// Builds the compositions from the parser outputs validating them and building the correct join
 /// orders required by the JoinIterators (that compute the shardings) in the process.
 pub(super) struct CompositionBuilder<'src, R: Registry> {
@@ -45,33 +62,144 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
         Ok(())
     }
 
+    /// Checks that reduce shardings are only used in reductions and that reductions are well-formed.
+    fn check_reduction(
+        fappl: &SpannedFunctionApplication,
+        fdecl: &FunctionDecl,
+    ) -> Result<(), ErrorDiagnostic> {
+        let mut reduce_sharding = None;
+        let mut feedback_outputs = HashSet::new();
+        for arg in fappl.v.args.iter() {
+            let name = arg.v.name;
+            let is_reduce_input =
+                matches!(arg.v.sharding, Sharding::ReduceAll | Sharding::ReduceKeyed);
+            if !is_reduce_input {
+                if arg.v.feedback.is_some() {
+                    ret_composition_err!(
+                        arg.span,
+                        InvalidReduction,
+                        "Argument {} has a feedback output but no reduce sharding.",
+                        name
+                    );
+                }
+                if fappl.v.is_reduction && arg.v.sharding != Sharding::All {
+                    ret_composition_err!(
+                        arg.span,
+                        InvalidReduction,
+                        "Argument {} of a reduction must use an all or a reduce sharding.",
+                        name
+                    );
+                }
+                continue;
+            }
+
+            if !fappl.v.is_reduction {
+                ret_composition_err!(
+                    arg.span,
+                    InvalidReduction,
+                    "Argument {} uses a reduce sharding but {} is not applied with reduce.",
+                    name,
+                    fappl.v.name
+                );
+            }
+            match reduce_sharding {
+                Some(sharding) if sharding != arg.v.sharding => {
+                    ret_composition_err!(
+                        arg.span,
+                        InvalidReduction,
+                        "Mixing reduceAll and reduceKeyed inputs."
+                    )
+                }
+                Some(Sharding::ReduceKeyed) => {
+                    ret_composition_err!(
+                        arg.span,
+                        InvalidReduction,
+                        "A reduction can have at most one reduceKeyed input."
+                    )
+                }
+                _ => reduce_sharding = Some(arg.v.sharding),
+            }
+            let Some(feedback) = arg.v.feedback else {
+                ret_composition_err!(
+                    arg.span,
+                    InvalidReduction,
+                    "Argument {} does not specify which output is fed back into it.",
+                    name
+                );
+            };
+            if !fdecl.returns.contains(&feedback) {
+                ret_composition_err!(
+                    arg.span,
+                    InvalidReduction,
+                    "Feedback output {} is not a declared return of function {}.",
+                    feedback,
+                    fappl.v.name
+                );
+            }
+            if !feedback_outputs.insert(feedback) {
+                ret_composition_err!(
+                    arg.span,
+                    InvalidReduction,
+                    "Output {} is fed back into more than one argument.",
+                    feedback
+                );
+            }
+        }
+
+        if !fappl.v.is_reduction {
+            return Ok(());
+        }
+        if reduce_sharding.is_none() {
+            ret_composition_err!(
+                fappl.span,
+                InvalidReduction,
+                "Reduction {} has no reduceAll or reduceKeyed input.",
+                fappl.v.name
+            );
+        }
+        if fappl.v.join_strategy.is_some() {
+            ret_composition_err!(
+                fappl.span,
+                InvalidReduction,
+                "Reduction {} cannot have a join strategy.",
+                fappl.v.name
+            );
+        }
+        for ret in fappl.v.rets.iter() {
+            if fdecl.returns.contains(&ret.v.name) && !feedback_outputs.contains(ret.v.name) {
+                ret_composition_err!(
+                    ret.span,
+                    InvalidReduction,
+                    "Output {} of a reduction is used but not fed back into any input.",
+                    ret.v.name
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn process_function_application(
         &mut self,
         fappl: &SpannedFunctionApplication,
         data_set_ids: &mut HashMap<&str, usize>,
     ) -> Result<FunctionTemplate, ErrorDiagnostic> {
         let fdecl = &self.declared_functions.get(&fappl.v.name).ok_or_else(|| {
-            ErrorDiagnostic::new(
-                fappl.span.clone(),
-                dandelion_err!(DandelionError::Composition(
-                    CompositionError::UnknownFunction(format!(
-                        "Unknown function '{}'.",
-                        fappl.v.name
-                    ))
-                )),
+            composition_err!(
+                fappl.span,
+                UnknownFunction,
+                "Unknown function '{}'.",
+                fappl.v.name
             )
         })?;
         if fdecl.params.len() < fappl.v.args.len() || fdecl.returns.len() < fappl.v.rets.len() {
-            return Err(ErrorDiagnostic::new(
-                fappl.span.clone(),
-                dandelion_err!(DandelionError::Composition(
-                    CompositionError::InvalidFunctionApplication(format!(
-                        "Function declaration and application mismatch for function {}.",
-                        fappl.v.name
-                    ))
-                )),
-            ));
+            ret_composition_err!(
+                fappl.span,
+                InvalidFunctionApplication,
+                "Function declaration and application mismatch for function {}.",
+                fappl.v.name
+            );
         }
+        Self::check_reduction(fappl, fdecl)?;
         let num_params = fdecl.params.len();
 
         // find the indices of the sets in the function application by looking though the definition
@@ -92,24 +220,24 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
                     .iter()
                     .map(|ident| {
                         let set_id = *data_set_ids.get(ident).ok_or_else(|| {
-                            ErrorDiagnostic::new(
-                                arg.span.clone(),
-                                dandelion_err!(DandelionError::Composition(CompositionError::UndefinedDataSet(format!(
-                                    "Could not find data set {} used as input for argument {} in function {}.",
-                                    ident, arg.v.name, fappl.v.name
-                                )))),
+                            composition_err!(
+                                arg.span,
+                                UndefinedDataSet,
+                                "Could not find data set {} used as input for argument {} in function {}.",
+                                ident,
+                                arg.v.name,
+                                fappl.v.name
                             )
                         })?;
                         if !seen_set_ids.insert(set_id) {
-                            return Err(ErrorDiagnostic::new(
-                                arg.span.clone(),
-                                dandelion_err!(DandelionError::Composition(
-                                    CompositionError::InvalidFunctionApplication(format!(
-                                        "Data set {} is used more than once as source for argument {} in function {}.",
-                                        ident, arg.v.name, fappl.v.name
-                                    ))
-                                )),
-                            ));
+                            ret_composition_err!(
+                                arg.span,
+                                InvalidFunctionApplication,
+                                "Data set {} is used more than once as source for argument {} in function {}.",
+                                ident,
+                                arg.v.name,
+                                fappl.v.name
+                            );
                         }
                         Ok(set_id)
                     })
@@ -119,17 +247,21 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
                     set_idcs: data_set_ids_arg,
                     sharding: arg.v.sharding,
                     optional: arg.v.optional,
+                    feedback: arg.v.feedback.and_then(|feedback| {
+                        fdecl
+                            .returns
+                            .iter()
+                            .position(|return_name| feedback == *return_name)
+                    }),
                 });
             } else {
-                return Err(ErrorDiagnostic::new(
-                    arg.span.clone(),
-                    dandelion_err!(DandelionError::Composition(
-                        CompositionError::InvalidFunctionApplication(format!(
-                        "Argument {} does not match any of the declared arguments for function {}.",
-                        arg.v.name, fappl.v.name
-                    ))
-                    )),
-                ));
+                ret_composition_err!(
+                    arg.span,
+                    InvalidFunctionApplication,
+                    "Argument {} does not match any of the declared arguments for function {}.",
+                    arg.v.name,
+                    fappl.v.name
+                );
             }
         }
 
@@ -153,14 +285,12 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
                     .iter()
                     .position(|param_name| *param_name == *arg_name)
                     .ok_or_else(|| {
-                        ErrorDiagnostic::new(
-                            fappl.span.clone(),
-                            dandelion_err!(DandelionError::Composition(
-                                CompositionError::InvalidFunctionApplication(format!(
-                                    "Join order for {} contains unknown argument name {}.",
-                                    fappl.v.name, arg_name
-                                ))
-                            )),
+                        composition_err!(
+                            fappl.span,
+                            InvalidFunctionApplication,
+                            "Join order for {} contains unknown argument name {}.",
+                            fappl.v.name,
+                            arg_name
                         )
                     })?;
                 // best span available for this argument slot, falling back to the whole
@@ -173,15 +303,12 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
 
                 // check that this set has not already been processed
                 if processed_sets[arg_set_idx] {
-                    return Err(ErrorDiagnostic::new(
+                    ret_composition_err!(
                         arg_span(),
-                        dandelion_err!(DandelionError::Composition(
-                            CompositionError::InvalidSecondJoin(format!(
-                                "Joining argument '{}' twice.",
-                                arg_name
-                            ))
-                        )),
-                    ));
+                        InvalidSecondJoin,
+                        "Joining argument '{}' twice.",
+                        arg_name
+                    );
                 }
                 processed_sets[arg_set_idx] = true;
 
@@ -197,9 +324,12 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
                         Sharding::Keyed(ref mut strategy) => {
                             if let Some(is_any) = curr_join_chain_any {
                                 if is_any {
-                                    return Err(ErrorDiagnostic::new(arg_span(), dandelion_err!(DandelionError::Composition(CompositionError::InvalidJoinSharding(format!(
-                                        "Mixing keyed and anyKeyed shardings: Encountered keyed while processing any chain for index {}.", arg_set_idx
-                                    ))))));
+                                    ret_composition_err!(
+                                        arg_span(),
+                                        InvalidJoinSharding,
+                                        "Mixing keyed and anyKeyed shardings: Encountered keyed while processing any chain for index {}.",
+                                        arg_set_idx
+                                    );
                                 }
                             }
                             curr_join_chain_any = Some(false);
@@ -211,9 +341,12 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
                         Sharding::AnyKeyed(ref mut strategy) => {
                             if let Some(is_any) = curr_join_chain_any {
                                 if !is_any {
-                                    return Err(ErrorDiagnostic::new(arg_span(), dandelion_err!(DandelionError::Composition(CompositionError::InvalidJoinSharding(format!(
-                                        "Mixing keyed and anyKeyed shardings: Encountered anyKeyed while processing non-any chain for index {}.", arg_set_idx
-                                    ))))));
+                                    ret_composition_err!(
+                                        arg_span(),
+                                        InvalidJoinSharding,
+                                        "Mixing keyed and anyKeyed shardings: Encountered anyKeyed while processing non-any chain for index {}.",
+                                        arg_set_idx
+                                    );
                                 }
                             }
                             curr_join_chain_any = Some(true);
@@ -222,9 +355,13 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
                                 *strategy = curr_strategy;
                             }
                         }
-                        _ => return Err(ErrorDiagnostic::new(arg_span(), dandelion_err!(DandelionError::Composition(CompositionError::InvalidJoinSharding(format!(
-                            "Joining set with non-keyed sharding (set_index: {}, sharding: {:?}.", arg_set_idx, input.sharding
-                        )))))),
+                        _ => ret_composition_err!(
+                            arg_span(),
+                            InvalidJoinSharding,
+                            "Joining set with non-keyed sharding (set_index: {}, sharding: {:?}.",
+                            arg_set_idx,
+                            input.sharding
+                        ),
                     }
                 }
             }
@@ -235,7 +372,7 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
                 continue;
             }
             if let Some(set_id) = set_id_opt {
-                if matches!(set_id.sharding, Sharding::Keyed(_)) {
+                if matches!(set_id.sharding, Sharding::Keyed(_) | Sharding::ReduceKeyed) {
                     processed_sets[set_idx] = true;
                     join_order.push(set_idx);
                 }
@@ -259,25 +396,24 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
                 .position(|return_name| ret.v.name == *return_name)
             {
                 let data_set_id = data_set_ids.get(&ret.v.ident).ok_or_else(|| {
-                    ErrorDiagnostic::new(
-                        ret.span.clone(),
-                        dandelion_err!(DandelionError::Composition(CompositionError::UndefinedDataSet(format!(
-                            "Could not find data set {} used as output for return {} in function {}.",
-                            ret.v.ident, ret.v.name, fappl.v.name
-                        )))),
+                    composition_err!(
+                        ret.span,
+                        UndefinedDataSet,
+                        "Could not find data set {} used as output for return {} in function {}.",
+                        ret.v.ident,
+                        ret.v.name,
+                        fappl.v.name
                     )
                 })?;
                 outputs[ret_set_idx] = Some(*data_set_id);
             } else {
-                return Err(ErrorDiagnostic::new(
-                    ret.span.clone(),
-                    dandelion_err!(DandelionError::Composition(
-                        CompositionError::InvalidFunctionApplication(format!(
-                            "Return {} does not match any of the declared returns for function {}.",
-                            ret.v.name, fappl.v.name
-                        ))
-                    )),
-                ));
+                ret_composition_err!(
+                    ret.span,
+                    InvalidFunctionApplication,
+                    "Return {} does not match any of the declared returns for function {}.",
+                    ret.v.name,
+                    fappl.v.name
+                );
             }
         }
         Ok(FunctionTemplate {
@@ -294,15 +430,12 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
     ) -> Result<(), ErrorDiagnostic> {
         // check if composition name is already taken
         if self.registry.id_exists(comp.v.name) || self.composition_ids.contains(&comp.v.name) {
-            return Err(ErrorDiagnostic::new(
-                comp.span.clone(),
-                dandelion_err!(DandelionError::Composition(
-                    CompositionError::DuplicateIdentifier(format!(
-                        "Composition identifier '{}' is already taken.",
-                        comp.v.name
-                    ))
-                )),
-            ));
+            ret_composition_err!(
+                comp.span,
+                DuplicateIdentifier,
+                "Composition identifier '{}' is already taken.",
+                comp.v.name
+            );
         }
         self.composition_ids.insert(comp.v.name);
 
@@ -314,15 +447,12 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
                 .insert(*input_set_name, data_set_counter)
                 .is_some()
             {
-                return Err(ErrorDiagnostic::new(
-                    comp.span.clone(),
-                    dandelion_err!(DandelionError::Composition(
-                        CompositionError::DuplicateSetName(format!(
-                            "Duplicate set name '{}'.",
-                            input_set_name
-                        ))
-                    )),
-                ));
+                ret_composition_err!(
+                    comp.span,
+                    DuplicateSetName,
+                    "Duplicate set name '{}'.",
+                    input_set_name
+                );
             }
             data_set_counter += 1;
         }
@@ -360,15 +490,12 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
                                 if output_sets_start <= *o.get() && *o.get() < output_end_idx {
                                     continue;
                                 } else {
-                                    return Err(ErrorDiagnostic::new(
-                                        ret.span.clone(),
-                                        dandelion_err!(DandelionError::Composition(
-                                            CompositionError::DuplicateSetName(format!(
-                                                "Duplicate set name '{}'.",
-                                                ret.v.ident
-                                            ))
-                                        )),
-                                    ));
+                                    ret_composition_err!(
+                                        ret.span,
+                                        DuplicateSetName,
+                                        "Duplicate set name '{}'.",
+                                        ret.v.ident
+                                    );
                                 }
                             }
                         }
@@ -497,16 +624,13 @@ impl<'src, R: Registry> CompositionBuilder<'src, R> {
                                 todo!("Need to implement loop support in compositions")
                             }
                         };
-                        return Err(ErrorDiagnostic::new(
+                        ret_composition_err!(
                             span,
-                            dandelion_err!(DandelionError::Composition(
-                                CompositionError::CyclicComposition(format!(
-                                    "Composition '{}' contains a cycle: {}.",
-                                    composition_name,
-                                    cycle.join(" -> ")
-                                ))
-                            )),
-                        ));
+                            CyclicComposition,
+                            "Composition '{}' contains a cycle: {}.",
+                            composition_name,
+                            cycle.join(" -> ")
+                        );
                     }
                     Visit::Done => {}
                 }

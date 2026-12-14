@@ -1,9 +1,11 @@
 use std::{
     iter, mem,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use crate::{
+    join_iterator::{JoinIterator, SetReduceIterator},
+    reduction::Reduction,
     set::CompositionSet,
     sharding::{create_sharding_iter, AnyShardingMode, Sharding},
     Executor,
@@ -58,6 +60,7 @@ struct Inner {
     incomplete_total: usize,
     num_outstanding: usize,
     all_started: bool,
+    reduction: Option<Reduction>,
 }
 
 impl Inner {
@@ -88,6 +91,7 @@ impl Function {
         join_order: Arc<Vec<usize>>,
         outputs: Vec<Option<Arc<CompositionSet>>>,
         mut min_set_bytes: Vec<usize>,
+        reduction: Option<Reduction>,
     ) -> Function {
         min_set_bytes.resize(inputs.len(), 0);
         // TODO: Retention is only needed when more than one input is still streaming. So this could
@@ -127,6 +131,7 @@ impl Function {
                 needs_retention,
                 num_outstanding: 0,
                 all_started: false,
+                reduction,
             }),
             min_set_bytes,
             function_id,
@@ -198,11 +203,18 @@ impl Function {
             inner.incomplete_total -= 1;
         }
 
-        let blocking = inner.is_blocking();
-        let complete = inner.is_complete();
+        self.start_invocations(inner, any_sharding_mode, exec);
+    }
 
+    /// Creates the invocations for the current inputs if all blocking inputs are complete.
+    fn start_invocations(
+        &self,
+        mut inner: MutexGuard<Inner>,
+        any_sharding_mode: &AnyShardingMode,
+        exec: &mut impl Executor,
+    ) {
         let mut num_created = 0;
-        if !blocking {
+        if !inner.is_blocking() {
             let mut sets = Vec::with_capacity(inner.inputs.len());
             let mut runnable = true;
             for in_opt in inner.inputs.iter() {
@@ -229,11 +241,33 @@ impl Function {
                 }
             }
             if runnable {
-                num_created =
-                    self.create_invocations(sets, any_sharding_mode, &self.min_set_bytes, exec);
+                let num_sets = sets.len();
+                let partial_reduction = inner.reduction.as_mut().and_then(|reduction| {
+                    reduction.next_partial_reduction(&mut sets, &self.min_set_bytes)
+                });
+                let mut iter = create_sharding_iter(
+                    sets,
+                    &self.join_order,
+                    any_sharding_mode,
+                    &self.min_set_bytes,
+                );
+                if let Some((reduce_sets, partitions, write_idcs)) = partial_reduction {
+                    // the reduce inputs are pending until all partial invocations have finished
+                    for input_idx in write_idcs.iter() {
+                        if let Some(input) = inner.inputs[*input_idx].as_mut() {
+                            input.set = InputSet::Incomplete;
+                            inner.incomplete_blocking += 1;
+                            inner.incomplete_total += 1;
+                        }
+                    }
+                    iter = SetReduceIterator::new(iter, reduce_sets, partitions, write_idcs);
+                }
+                num_created = self.enqueue_invocations(iter, num_sets, exec);
             }
         }
 
+        // partial invocations feed the function again, in which case it is not complete anymore
+        let complete = inner.is_complete();
         inner.num_outstanding += num_created;
         inner.all_started = complete;
         // each invocation holds its own inputs, so the data can be freed as invocations finish
@@ -332,7 +366,14 @@ impl Function {
         drop(inner);
 
         let num_created = if runnable {
-            self.create_invocations(sets, any_sharding_mode, &self.min_set_bytes, exec)
+            let num_sets = sets.len();
+            let iter = create_sharding_iter(
+                sets,
+                &self.join_order,
+                any_sharding_mode,
+                &self.min_set_bytes,
+            );
+            self.enqueue_invocations(iter, num_sets, exec)
         } else {
             0
         };
@@ -380,19 +421,14 @@ impl Function {
         }
     }
 
-    /// Extends `out` with the invocations for the given sets and returns how many were created.
-    fn create_invocations(
+    /// Enqueues an invocation for each element of the iterator and returns how many were created.
+    fn enqueue_invocations(
         &self,
-        sets: Vec<Option<(DataSet, Sharding)>>,
-        any_sharding_mode: &AnyShardingMode,
-        min_set_bytes: &[usize],
+        iter_opt: Option<Box<dyn JoinIterator>>,
+        num_sets: usize,
         exec: &mut impl Executor,
     ) -> usize {
-        let num_sets = sets.len();
-
-        let Some(mut iter) =
-            create_sharding_iter(sets, &self.join_order, any_sharding_mode, min_set_bytes)
-        else {
+        let Some(mut iter) = iter_opt else {
             return 0;
         };
 
@@ -427,9 +463,31 @@ impl Function {
         any_sharding_mode: &AnyShardingMode,
         exec: &mut impl Executor,
     ) {
-        let mut inner = self.inner.lock().expect("Function lock poisoned!");
+        let mut guard = self.inner.lock().expect("Function lock poisoned!");
+        let inner = &mut *guard;
 
         inner.num_outstanding -= 1;
+
+        // feed outputs of a partial reduction back into the reduction
+        if let Some(reduction) = inner.reduction.as_mut().filter(|_| !inner.all_started) {
+            reduction.add_partial_output(&sets);
+            if inner.num_outstanding > 0 {
+                return;
+            }
+
+            for reduction_set in reduction.reduction_sets.iter_mut() {
+                if let Some(input) = inner.inputs[reduction_set.input_idx].as_mut() {
+                    let collected =
+                        mem::replace(&mut reduction_set.partial_set, DataSetAccumulator::new());
+                    input.set = InputSet::Complete(collected.collect_unsorted());
+                    inner.incomplete_blocking -= 1;
+                    inner.incomplete_total -= 1;
+                }
+            }
+            self.start_invocations(guard, any_sharding_mode, exec);
+            return;
+        }
+
         let complete = inner.all_started && inner.num_outstanding == 0;
 
         if sets.is_empty() {
@@ -538,6 +596,7 @@ mod tests {
             vec![0].into(),
             vec![None],
             vec![0],
+            None,
         ));
         input_set.add_blocking_consumer(function.clone(), 0, false);
 
@@ -567,6 +626,7 @@ mod tests {
             vec![0, 1].into(),
             vec![None],
             vec![0, 0],
+            None,
         ));
         all_set.add_blocking_consumer(function.clone(), 0, false);
         each_set.add_non_blocking_consumer(function.clone(), 1);
@@ -619,6 +679,7 @@ mod tests {
             vec![0].into(),
             vec![Some(output_set.clone())],
             vec![0],
+            None,
         ));
         input_set.add_blocking_consumer(function.clone(), 0, false);
 
@@ -652,6 +713,7 @@ mod tests {
             vec![0, 1].into(),
             vec![None],
             vec![0, 0],
+            None,
         ));
         let all_set = Arc::new(CompositionSet::new());
         input_set.add_non_blocking_consumer(function.clone(), 0);
@@ -701,6 +763,7 @@ mod tests {
             vec![0].into(),
             vec![None],
             vec![0],
+            None,
         ));
         input_set.add_blocking_consumer(function.clone(), 0, false);
 
@@ -726,6 +789,7 @@ mod tests {
             vec![0, 1].into(),
             vec![None],
             vec![0, 0],
+            None,
         ));
         set_a.add_non_blocking_consumer(function.clone(), 0);
         set_b.add_non_blocking_consumer(function.clone(), 1);
@@ -769,6 +833,7 @@ mod tests {
             vec![0, 1].into(),
             vec![None],
             vec![0, 0],
+            None,
         ));
         set_a.add_non_blocking_consumer(function.clone(), 0);
         set_b.add_non_blocking_consumer(function.clone(), 1);

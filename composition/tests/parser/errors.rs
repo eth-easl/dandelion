@@ -229,3 +229,106 @@ fn undefined_set_in_multiset_input_is_rejected() {
     let registry = TestRegistry::new().with_function("Foo", &["A"], &["B"]);
     expect_parse_error(src, &registry, "Could not find data set Z");
 }
+
+/// Asserts that the given application of a reduction function is rejected.
+fn expect_reduction_error(application: &str, expected_substring: &str) {
+    let src = format!(
+        r#"
+        function Combine(Cfg, A, B) => (OutA, OutB);
+        composition Test(Config, X, Y) => (R, S) {{
+            {application}
+        }}
+    "#
+    );
+    let registry =
+        TestRegistry::new().with_function("Combine", &["Cfg", "A", "B"], &["OutA", "OutB"]);
+    expect_parse_error(&src, &registry, expected_substring);
+}
+
+#[test]
+fn reduce_sharding_without_reduce_keyword_is_rejected() {
+    expect_reduction_error(
+        "Combine(A = reduceAll X<OutA) => (R = OutA);",
+        "Combine is not applied with reduce",
+    );
+}
+
+#[test]
+fn feedback_on_non_reduce_sharding_is_rejected() {
+    expect_reduction_error(
+        "Combine(A = all X<OutA) => (R = OutA);",
+        "Argument A has a feedback output but no reduce sharding",
+    );
+}
+
+#[test]
+fn reduction_without_reduce_input_is_rejected() {
+    expect_reduction_error(
+        "reduce Combine(A = all X) => (R = OutA);",
+        "has no reduceAll or reduceKeyed input",
+    );
+}
+
+#[test]
+fn reduction_with_other_parallel_input_is_rejected() {
+    expect_reduction_error(
+        "reduce Combine(A = reduceAll X<OutA, B = each Y) => (R = OutA);",
+        "Argument B of a reduction must use an all or a reduce sharding",
+    );
+}
+
+#[test]
+fn mixing_reduce_all_and_reduce_keyed_is_rejected() {
+    expect_reduction_error(
+        "reduce Combine(A = reduceAll X<OutA, B = reduceKeyed Y<OutB) => (R = OutA);",
+        "Mixing reduceAll and reduceKeyed inputs",
+    );
+}
+
+#[test]
+fn multiple_reduce_keyed_inputs_are_rejected() {
+    expect_reduction_error(
+        "reduce Combine(A = reduceKeyed X<OutA, B = reduceKeyed Y<OutB) => (R = OutA);",
+        "at most one reduceKeyed input",
+    );
+}
+
+#[test]
+fn reduction_with_join_strategy_is_rejected() {
+    expect_reduction_error(
+        "reduce Combine(A = reduceAll X<OutA, B = all Y) => (R = OutA) by A inner B;",
+        "cannot have a join strategy",
+    );
+}
+
+#[test]
+fn reduce_input_without_feedback_is_rejected() {
+    expect_reduction_error(
+        "reduce Combine(A = reduceAll X) => (R = OutA);",
+        "Argument A does not specify which output is fed back into it",
+    );
+}
+
+#[test]
+fn unknown_feedback_output_is_rejected() {
+    expect_reduction_error(
+        "reduce Combine(A = reduceAll X<Other) => (R = OutA);",
+        "Feedback output Other is not a declared return",
+    );
+}
+
+#[test]
+fn feeding_one_output_into_two_inputs_is_rejected() {
+    expect_reduction_error(
+        "reduce Combine(A = reduceAll X<OutA, B = reduceAll Y<OutA) => (R = OutA);",
+        "Output OutA is fed back into more than one argument",
+    );
+}
+
+#[test]
+fn used_output_that_is_not_fed_back_is_rejected() {
+    expect_reduction_error(
+        "reduce Combine(A = reduceAll X<OutA) => (R = OutA, S = OutB);",
+        "Output OutB of a reduction is used but not fed back",
+    );
+}

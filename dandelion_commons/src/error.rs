@@ -331,6 +331,8 @@ pub enum CompositionError {
     InvalidJoinSharding(String),
     /// A function in the composition (transitively) consumes one of its own outputs.
     CyclicComposition(String),
+    /// Function application is not a valid reduction.
+    InvalidReduction(String),
 }
 
 impl CompositionError {
@@ -346,7 +348,8 @@ impl CompositionError {
             | CompositionError::DuplicateSetName(msg)
             | CompositionError::InvalidSecondJoin(msg)
             | CompositionError::InvalidJoinSharding(msg)
-            | CompositionError::CyclicComposition(msg) => msg.clone(),
+            | CompositionError::CyclicComposition(msg)
+            | CompositionError::InvalidReduction(msg) => msg.clone(),
         }
     }
 }

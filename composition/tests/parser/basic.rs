@@ -159,3 +159,33 @@ fn multiset_input_parses() {
     let registry = TestRegistry::new().with_function("Foo", &["A", "B"], &["C"]);
     parse_composition(src, "Test", &registry);
 }
+
+#[test]
+fn optional_multiset_reduce_input_with_whitespace_parses() {
+    let src = r#"
+        function Foo(A) => (B);
+        composition Test(X, Y) => (Out) {
+            reduce Foo(A = optional reduceAll { X, Y } < B ) => (Out = B);
+        }
+    "#;
+    let registry = TestRegistry::new().with_function("Foo", &["A"], &["B"]);
+    parse_composition(src, "Test", &registry);
+}
+
+#[test]
+fn reduce_is_still_a_valid_function_name() {
+    let src = r#"
+        function reduce(A) => (B);
+        function reduceItems(A) => (B);
+        composition Test(X) => (Out) {
+            reduce(A = all X) => (S1 = B);
+            reduce (A = all S1) => (S2 = B);
+            reduce reduce(A = reduceAll S2<B) => (S3 = B);
+            reduceItems(A = all S3) => (Out = B);
+        }
+    "#;
+    let registry = TestRegistry::new()
+        .with_function("reduce", &["A"], &["B"])
+        .with_function("reduceItems", &["A"], &["B"]);
+    parse_composition(src, "Test", &registry);
+}

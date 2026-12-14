@@ -790,6 +790,80 @@ impl JoinIterator for AnyIterator {
     }
 }
 
+/// Implements the JoinIterator for the partial invocations of a reduction.
+/// The sets are partitioned together, i.e. each partition gets one range of every set.
+pub(crate) struct SetReduceIterator {
+    left: Option<Box<dyn JoinIterator>>,
+    set_groups: Vec<Vec<DataSet>>,
+    set_groups_idx: usize,
+    write_idcs: Vec<usize>,
+}
+
+impl SetReduceIterator {
+    /// Takes the sorted sets and for every partition the item range of each set.
+    #[allow(clippy::new_ret_no_self)]
+    pub(crate) fn new(
+        left: Option<Box<dyn JoinIterator>>,
+        sets: Vec<DataSet>,
+        partitions: Vec<Vec<Range<usize>>>,
+        write_idcs: Vec<usize>,
+    ) -> Option<Box<dyn JoinIterator>> {
+        debug_assert_ne!(0, partitions.len());
+        debug_assert_eq!(sets.len(), write_idcs.len());
+
+        let mut set_groups = Vec::with_capacity(partitions.len());
+        for ranges in partitions {
+            let mut set_group = Vec::with_capacity(sets.len());
+            for (set, range) in sets.iter().zip(ranges) {
+                set_group.push(DataSet::from_items(Arc::new(set.items[range].to_vec())));
+            }
+            set_groups.push(set_group);
+        }
+        Some(Box::new(Self {
+            left,
+            set_groups,
+            set_groups_idx: 0,
+            write_idcs,
+        }))
+    }
+}
+
+impl JoinIterator for SetReduceIterator {
+    fn reduce_any_partitions(&mut self, any_parallelisms: Vec<AnySetGroup>) {
+        if let Some(left) = self.left.as_mut() {
+            left.reduce_any_partitions(any_parallelisms);
+        } else {
+            debug_assert!(any_parallelisms.is_empty());
+        }
+    }
+
+    fn fill_in(&mut self, to_fill: &mut Vec<DataSet>) {
+        debug_assert!(self.set_groups_idx < self.set_groups.len());
+        for (i, write_idx) in self.write_idcs.iter().enumerate() {
+            to_fill[*write_idx] = self.set_groups[self.set_groups_idx][i].clone();
+        }
+        if let Some(left) = &mut self.left {
+            left.fill_in(to_fill);
+        }
+    }
+
+    fn advance(&mut self) -> bool {
+        if self.set_groups_idx + 1 < self.set_groups.len() {
+            self.set_groups_idx += 1;
+            return true;
+        }
+        if let Some(left) = &mut self.left {
+            if left.advance() {
+                self.set_groups_idx = 0;
+                return true;
+            }
+        }
+        // set set_groups_idx to the end so we can't accidentally copy something
+        self.set_groups_idx = self.set_groups.len();
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,6 +896,10 @@ mod tests {
                 pos: Position { offset: 0, size },
             },
         )
+    }
+
+    fn keys(set: &DataSet) -> Vec<u32> {
+        set.items.iter().map(|item| item.key).collect()
     }
 
     #[test]
@@ -877,6 +955,39 @@ mod tests {
             out[0].items.len(),
             4,
             "all 4 items should have been merged into one group"
+        );
+        assert!(!iter.advance());
+    }
+
+    #[test]
+    fn set_reduce_iterator_pairs_the_partitions_of_all_sets() {
+        let all_set = DataSet::from_items(Arc::new(vec![item(100), item(101)]));
+        let mut iter = SetReduceIterator::new(
+            SetAllIterator::new(None, all_set, 1),
+            vec![
+                DataSet::from_items(Arc::new((0..5).map(item).collect())),
+                DataSet::from_items(Arc::new((10..12).map(item).collect())),
+            ],
+            vec![vec![0..2, 0..1], vec![2..5, 1..2]],
+            vec![0, 2],
+        )
+        .unwrap();
+
+        let mut seen = Vec::new();
+        loop {
+            let mut out = vec![DataSet::default(); 3];
+            iter.fill_in(&mut out);
+            seen.push(out.iter().map(keys).collect::<Vec<_>>());
+            if !iter.advance() {
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                vec![vec![0, 1], vec![100, 101], vec![10]],
+                vec![vec![2, 3, 4], vec![100, 101], vec![11]],
+            ]
         );
         assert!(!iter.advance());
     }

@@ -24,6 +24,8 @@ pub(crate) enum Sharding {
     Keyed(JoinStrategy),
     AnyEach,
     AnyKeyed(JoinStrategy),
+    ReduceAll,
+    ReduceKeyed,
 }
 
 impl Sharding {
@@ -32,7 +34,10 @@ impl Sharding {
     }
 
     pub(crate) fn requires_sorting(&self) -> bool {
-        matches!(self, Sharding::Keyed(_) | Sharding::AnyKeyed(_))
+        matches!(
+            self,
+            Sharding::Keyed(_) | Sharding::AnyKeyed(_) | Sharding::ReduceKeyed
+        )
     }
 }
 
@@ -127,6 +132,15 @@ pub(crate) fn create_sharding_iter(
     if set_num == 0 {
         trace!("Found empty sharding.");
         return None;
+    }
+
+    // the final invocations of a reduction are the same as for the non-reducing shardings
+    for (_, sharding) in sets.iter_mut().flatten() {
+        match sharding {
+            Sharding::ReduceAll => *sharding = Sharding::All,
+            Sharding::ReduceKeyed => *sharding = Sharding::Keyed(JoinStrategy::Cross),
+            _ => (),
+        }
     }
 
     // first create the iterators for keyed shardings
@@ -240,6 +254,9 @@ pub(crate) fn create_sharding_iter(
                 }
                 Sharding::Keyed(_) => {
                     panic!("Expecting key shardings to preceed all other shardings.");
+                }
+                Sharding::ReduceAll | Sharding::ReduceKeyed => {
+                    unreachable!("Reduce shardings are replaced before creating the iterators.");
                 }
             }
         }

@@ -62,6 +62,7 @@ struct InputDescriptor<'src> {
     idents: Vec<Ident<'src>>,
     sharding: Sharding,
     optional: bool,
+    feedback: Option<Ident<'src>>,
     // TODO loop_cond: LoopCond,
 }
 type SpannedInputDescriptor<'src> = Spanned<InputDescriptor<'src>>;
@@ -86,6 +87,7 @@ struct FunctionApplication<'src> {
     args: Vec<SpannedInputDescriptor<'src>>,
     rets: Vec<SpannedOutputDescriptor<'src>>,
     join_strategy: Option<FunctionApplicationJoinStrategy<'src>>,
+    is_reduction: bool,
 }
 type SpannedFunctionApplication<'src> = Spanned<FunctionApplication<'src>>;
 
@@ -175,13 +177,17 @@ impl<'src, R: Registry> Parser<'src, R> {
                     .or(just("keyed"))
                     .or(just("each"))
                     .or(just("anyKeyed"))
-                    .or(just("anyEach")))
+                    .or(just("anyEach"))
+                    .or(just("reduceAll"))
+                    .or(just("reduceKeyed")))
                 .map(|sharding| match sharding {
                     "all" => Sharding::All,
                     "keyed" => Sharding::Keyed(JoinStrategy::Cross),
                     "each" => Sharding::Each,
                     "anyKeyed" => Sharding::AnyKeyed(JoinStrategy::Cross),
                     "anyEach" => Sharding::AnyEach,
+                    "reduceAll" => Sharding::ReduceAll,
+                    "reduceKeyed" => Sharding::ReduceKeyed,
                     _ => unreachable!(),
                 })
                 .padded_by(pad()),
@@ -194,12 +200,21 @@ impl<'src, R: Registry> Parser<'src, R> {
                     .collect::<Vec<_>>()
                     .delimited_by(just('{').padded_by(pad()), just('}').padded_by(pad()))),
             )
-            .map(|(((name, optional), sharding), idents)| InputDescriptor {
-                name,
-                idents,
-                sharding,
-                optional: optional.is_some(),
-            })
+            .then(
+                just('<')
+                    .padded_by(pad())
+                    .ignore_then(ident().padded_by(pad()))
+                    .or_not(),
+            )
+            .map(
+                |((((name, optional), sharding), idents), feedback)| InputDescriptor {
+                    name,
+                    idents,
+                    sharding,
+                    optional: optional.is_some(),
+                    feedback,
+                },
+            )
             .map_with(|v, e| Spanned::new(v, e.span().into_range()));
 
         let output_descriptor = ident()
@@ -248,7 +263,15 @@ impl<'src, R: Registry> Parser<'src, R> {
                 }),
         );
 
-        let function_application = ident()
+        // only a keyword if a function name follows, so functions may still be called `reduce`
+        let reduce_keyword = text::keyword("reduce")
+            .padded_by(pad())
+            .then_ignore(ident().rewind())
+            .or_not()
+            .map(|keyword| keyword.is_some());
+
+        let function_application = reduce_keyword
+            .then(ident())
             .then(
                 input_descriptor
                     .separated_by(just(',').padded_by(pad()))
@@ -266,11 +289,12 @@ impl<'src, R: Registry> Parser<'src, R> {
             .padded_by(pad())
             .then(by_join_strategy.or_not())
             .map(
-                |(((name, args), rets), join_strategy)| FunctionApplication {
+                |((((is_reduction, name), args), rets), join_strategy)| FunctionApplication {
                     name,
                     args,
                     rets,
                     join_strategy,
+                    is_reduction,
                 },
             )
             .map_with(|v, e| Spanned::new(v, e.span().into_range()))

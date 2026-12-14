@@ -17,7 +17,7 @@ use dandelion_commons::{
     FunctionRegistryError,
 };
 use memory::{
-    data::{DataItem, DataSet, Position},
+    data::{DataItem, DataSet, ItemData, Position, RemoteData},
     Context, LocalData,
 };
 
@@ -114,6 +114,13 @@ pub fn item(ident: &str, key: u32) -> DataItem {
             pos: Position { offset: 0, size: 0 },
         },
     )
+}
+
+/// Builds a dummy `DataItem` with data of the given size residing on another node.
+#[allow(dead_code)] // not used by every test binary
+pub fn remote_item(ident: &str, key: u32, node_id: u64, size: usize) -> DataItem {
+    let data = ItemData::Remote(RemoteData::new(node_id, 0, size));
+    DataItem::new(ident.to_string(), key, data)
 }
 
 /// An invocation as enqueued by the composition, collected by the tests to inspect it.
