@@ -219,13 +219,15 @@ impl fmt::Display for Recorder {
             write!(_f, ", \"children\": [")?;
             let mut need_comma = false;
             if let Some(children) = self.inner.children.get() {
-                for child_recorders in children.iter().flatten() {
+                // A statement without invocations (None) is written as an empty group, so the
+                // index of a group stays the index of its statement
+                for child_recorders in children.iter() {
                     if need_comma {
                         write!(_f, ",")?;
                     }
                     write!(_f, "[")?;
                     let mut has_prev = false;
-                    for r in child_recorders.iter() {
+                    for r in child_recorders.iter().flatten() {
                         if has_prev {
                             write!(_f, ",")?;
                         }
@@ -270,5 +272,19 @@ mod tests {
         let mut out = String::new();
         write_json_string(&mut out, "composition q(a) => (b) {\n\tf(x = \"a\\b\");\u{1}}").unwrap();
         assert_eq!(out, r#""composition q(a) => (b) {\n\tf(x = \"a\\b\");\u0001}""#);
+    }
+
+    #[cfg(any(feature = "trace-data", feature = "trace-timestamps"))]
+    #[test]
+    fn groups_keep_their_statement_index_and_plan_is_written() {
+        use super::Recorder;
+        use std::{sync::Arc, time::Instant};
+        let mut root = Recorder::new(Arc::new("q".to_string()), 0, Instant::now());
+        let child = Recorder::new_from_parent(Arc::new("f".to_string()), 0, &root);
+        child.set_plan("composition f () => () {}");
+        root.add_children(vec![None, Some(vec![child])]);
+        let json = root.to_string();
+        assert!(json.contains(r#""children": [[],[{"id": "f""#), "{}", json);
+        assert!(json.contains(r#""plan": "composition f () => () {}""#), "{}", json);
     }
 }
