@@ -31,6 +31,10 @@ struct Inner {
     /// The peak observed memory in bytes a function used during it's execution.
     peak_memory: UnsafeCell<u64>,
 
+    /// The source (composition DSL) of the composition this recorder records, if it was not
+    /// registered beforehand: the plan a metafunction's planner returned.
+    plan: OnceCell<String>,
+
     /// The timestamp traces (only collected with `trace-timestamps` feature).
     #[cfg(feature = "trace-timestamps")]
     timestamps: TimestampCollection,
@@ -64,6 +68,7 @@ impl Recorder {
                 node_id: UnsafeCell::new(0),
                 children: OnceCell::new(),
                 peak_memory: UnsafeCell::new(0),
+                plan: OnceCell::new(),
                 #[cfg(feature = "trace-timestamps")]
                 timestamps: TimestampCollection::new(_start),
                 #[cfg(feature = "trace-data")]
@@ -80,6 +85,7 @@ impl Recorder {
                 node_id: UnsafeCell::new(0),
                 children: core::cell::OnceCell::new(),
                 peak_memory: UnsafeCell::new(0),
+                plan: core::cell::OnceCell::new(),
                 #[cfg(feature = "trace-timestamps")]
                 timestamps: TimestampCollection::new(_parent.inner.timestamps.start),
                 #[cfg(feature = "trace-data")]
@@ -91,6 +97,13 @@ impl Recorder {
     pub fn add_children(&mut self, _children: Vec<Option<Vec<Recorder>>>) {
         #[cfg(any(feature = "trace-data", feature = "trace-timestamps"))]
         let _ = self.inner.children.set(_children);
+    }
+
+    /// Records the source (composition DSL) of the composition this recorder records, e.g. the
+    /// plan returned by a metafunction's planner. Only the first call has an effect.
+    pub fn set_plan(&self, _plan: &str) {
+        #[cfg(any(feature = "trace-data", feature = "trace-timestamps"))]
+        let _ = self.inner.plan.set(_plan.to_string());
     }
 
     /// Assuming this is only set once for a node.
@@ -164,7 +177,8 @@ impl fmt::Debug for Recorder {
                 .field("function_id", &self.inner.function_id)
                 .field("node_id", &self.inner.node_id)
                 .field("children", &self.inner.children)
-                .field("peak_memory", &self.inner.peak_memory);
+                .field("peak_memory", &self.inner.peak_memory)
+                .field("plan", &self.inner.plan);
 
             #[cfg(feature = "trace-timestamps")]
             dbg_struct.field("timestamps", &self.inner.timestamps);
@@ -197,6 +211,11 @@ impl fmt::Display for Recorder {
             #[cfg(feature = "trace-data")]
             write!(_f, ", \"data\": {}", self.inner.data)?;
 
+            if let Some(plan) = self.inner.plan.get() {
+                write!(_f, ", \"plan\": ")?;
+                write_json_string(_f, plan)?;
+            }
+
             write!(_f, ", \"children\": [")?;
             let mut need_comma = false;
             if let Some(children) = self.inner.children.get() {
@@ -221,5 +240,35 @@ impl fmt::Display for Recorder {
         }
         #[cfg(all(not(feature = "trace-data"), not(feature = "trace-timestamps")))]
         Ok(())
+    }
+}
+
+/// Writes `s` as a JSON string literal (quoted and escaped).
+#[cfg_attr(not(any(feature = "trace-data", feature = "trace-timestamps")), allow(dead_code))]
+fn write_json_string(f: &mut impl fmt::Write, s: &str) -> fmt::Result {
+    f.write_char('"')?;
+    for c in s.chars() {
+        match c {
+            '"' => f.write_str("\\\"")?,
+            '\\' => f.write_str("\\\\")?,
+            '\n' => f.write_str("\\n")?,
+            '\r' => f.write_str("\\r")?,
+            '\t' => f.write_str("\\t")?,
+            c if (c as u32) < 0x20 => write!(f, "\\u{:04x}", c as u32)?,
+            c => f.write_char(c)?,
+        }
+    }
+    f.write_char('"')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_json_string;
+
+    #[test]
+    fn json_string_is_escaped() {
+        let mut out = String::new();
+        write_json_string(&mut out, "composition q(a) => (b) {\n\tf(x = \"a\\b\");\u{1}}").unwrap();
+        assert_eq!(out, r#""composition q(a) => (b) {\n\tf(x = \"a\\b\");\u0001}""#);
     }
 }

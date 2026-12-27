@@ -574,7 +574,8 @@ impl Dispatcher {
     ///
     /// The recorder of the application gets `DynamicParsingEnd` once the plan is parsed and two
     /// children: the planner (traced as `<function_id>::planner`) and the plan (traced as its
-    /// composition name), both with `ShardingStart` set when they are started.
+    /// composition name, with the plan's source as `plan`), both with `ShardingStart` set when
+    /// they are started.
     async fn queue_meta_function(
         &self,
         composition_id: usize,
@@ -611,10 +612,11 @@ impl Dispatcher {
         // parse plan is a string of composition DSL
         // TODO: instead of using string and composition DSL, use own format to make it
         // easier to write in SDK & save the parsing pass here
+        let plan_source = read_composition(&planner_output)?;
         let (plan_id, plan, num_additional_sets) = parse_plan(
             &self.function_registry,
             &function_id,
-            &read_composition(&planner_output)?,
+            &plan_source,
             &application,
         )?;
         recorder.set_timestamp_now(Timestamp::DynamicParsingEnd);
@@ -631,6 +633,8 @@ impl Dispatcher {
         // the composition returned by the planner is executed normally via queue_composition
         let plan_recorder = Recorder::new_from_parent(plan_id, plan_inputs.len(), &recorder);
         plan_recorder.set_timestamp_now(Timestamp::ShardingStart);
+        // the plan is not registered anywhere, so the trace carries its source
+        plan_recorder.set_plan(&plan_source);
         let result = self
             .queue_composition(
                 composition_id,
